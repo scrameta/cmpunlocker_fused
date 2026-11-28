@@ -166,8 +166,12 @@ unlocks:
       feature_override_ecc:   { addr: "0x0082380c", value: "0x00999999" }
       feature_override_ecc_1: { addr: "0x00823810", value: "0x003ffebf" }
       feature_override_ecc_2: { addr: "0x0082382c", value: "0x0000000f" }
-      ecc_control:          { addr: "0x009a0470", value: "0x00000041" }
-      ltcg_dstcfg0:         { addr: "0x0017e318", value: "0x00000001" }
+      feature_readout:        { addr: "0x00823814" }
+      feature_readout_2:      { addr: "0x00823828" }
+      fuse_ecc_en:            { addr: "0x00820228" }
+      ecc_control:            { addr: "0x009a0470", value: "0x00000041" }
+      ltcg_dstcfg0:           { addr: "0x0017e318", value: "0x00000001" }
+      ltcg_global_21c:        { addr: "0x0017e21c", value: "0x00000001" }
 
   ecc-fbpa-static:
     patch: ecc-fbpa-static.patch
@@ -175,7 +179,9 @@ unlocks:
 
   ecc-reporting:
     patch: ecc-reporting.patch
-    registers: {}
+    registers:
+      feature_readout:        { addr: "0x00823814" }
+      ecc_control:            { addr: "0x009a0470" }
 
   p8_low_power:
     patch: p8-low-power.patch

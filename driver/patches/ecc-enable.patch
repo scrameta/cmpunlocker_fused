@@ -1,6 +1,6 @@
 --- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
 +++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
-@@ -5869,6 +5869,39 @@
+@@ -5869,6 +5869,96 @@
                        PCIE_LINK_SPEED_OF(statAfter));
          }
  
@@ -21,22 +21,136 @@
 +                { 0x0017e318U, 0x00000001U, 1U },
 +                { 0x0017e21cU, 0x00000001U, 1U },
 +            };
-+            NvU32 eccI, eccV;
++            NvU32 eccI, eccAttempt, eccOk = 0U;
 +            for (eccI = 0; eccI < NV_ARRAY_ELEMENTS(eccRcp); eccI++)
 +            {
-+                GPU_REG_WR32(pGpu, 0x001fa824U, 0xffffffffU);
-+                GPU_REG_WR32(pGpu, 0x001fa828U, 0x00000000U);
-+                eccV = eccRcp[eccI].isOr ? (GPU_REG_RD32(pGpu, eccRcp[eccI].addr) | eccRcp[eccI].val) : eccRcp[eccI].val;
-+                (void) kgspSec2PostblTimingRefillPayload(pGpu, pKernelGsp, eccRcp[eccI].addr, eccV);
-+                (void) kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp,
-+                    memdescGetPhysAddr(SEC2_POSTBL_TIMING_WPR_META_DESC(pKernelGsp), AT_GPU, 0));
++                NvBool eccWrote = NV_FALSE;
++                NvU32 eccV = eccRcp[eccI].val;
++                NvU32 eccRd = 0xffffffffU;
++                NV_STATUS eccStatus = NV_ERR_GENERIC;
++
++                for (eccAttempt = 0; eccAttempt < 2U && !eccWrote; eccAttempt++)
++                {
++                    GPU_REG_WR32(pGpu, 0x001fa824U, 0xffffffffU);
++                    GPU_REG_WR32(pGpu, 0x001fa828U, 0x00000000U);
++                    if (eccRcp[eccI].isOr)
++                    {
++                        NvU32 eccCur = GPU_REG_RD32(pGpu, eccRcp[eccI].addr);
++                        if (eccCur == 0xffffffffU || (eccCur & 0xffff0000U) == 0xbadf0000U)
++                        {
++                            eccRd = eccCur;
++                            eccStatus = NV_ERR_INVALID_READ;
++                            break;
++                        }
++                        eccV = eccCur | eccRcp[eccI].val;
++                    }
++                    else
++                    {
++                        eccV = eccRcp[eccI].val;
++                    }
++                    eccStatus = kgspSec2PostblTimingRefillPayload(pGpu, pKernelGsp, eccRcp[eccI].addr, eccV);
++                    if (eccStatus != NV_OK)
++                        continue;
++                    eccStatus = kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp,
++                        memdescGetPhysAddr(SEC2_POSTBL_TIMING_WPR_META_DESC(pKernelGsp), AT_GPU, 0));
++                    eccRd = GPU_REG_RD32(pGpu, eccRcp[eccI].addr);
++                    if (eccRcp[eccI].isOr)
++                    {
++                        eccWrote = (eccRd != 0xffffffffU) &&
++                                   ((eccRd & 0xffff0000U) != 0xbadf0000U) &&
++                                   ((eccRd & eccRcp[eccI].val) == eccRcp[eccI].val);
++                    }
++                    else
++                    {
++                        eccWrote = (eccRd == eccV);
++                    }
++                }
++                if (eccWrote)
++                {
++                    eccOk++;
++                }
++                else
++                {
++                    NV_PRINTF(LEVEL_ERROR,
++                              "SEC2_DEBUG: CMP ECC FAILED [%u] addr=0x%08x want=0x%08x isOr=%u status=0x%x rd=0x%08x\n",
++                              eccI, eccRcp[eccI].addr, eccV, eccRcp[eccI].isOr, eccStatus, eccRd);
++                }
 +            }
 +            GPU_REG_WR32(pGpu, 0x001fa81cU, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa820U, 0x00000000U);
 +            GPU_REG_WR32(pGpu, 0x001fa824U, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa828U, 0x00000000U);
 +            GPU_REG_WR32(pGpu, 0x001fa804U, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa808U, 0x00000000U);
 +            GPU_REG_WR32(pGpu, 0x001fa82cU, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa830U, 0x00000000U);
 +            GPU_REG_WR32(pGpu, 0x001fa80cU, GPU_REG_RD32(pGpu, 0x001fa80cU) & ~0x10U);
++            NV_PRINTF(LEVEL_ERROR,
++                      "SEC2_DEBUG: CMP ECC pre-GSP ok=%u/%u FEAT_OVR=0x%08x/0x%08x/0x%08x "
++                      "RO=0x%08x FUSE=%u FBPA_ECC=0x%08x LTCG=0x%08x/0x%08x\n",
++                      eccOk, (NvU32)NV_ARRAY_ELEMENTS(eccRcp),
++                      GPU_REG_RD32(pGpu, 0x0082380cU),
++                      GPU_REG_RD32(pGpu, 0x00823810U),
++                      GPU_REG_RD32(pGpu, 0x0082382cU),
++                      GPU_REG_RD32(pGpu, 0x00823814U),
++                      GPU_REG_RD32(pGpu, 0x00820228U) & 1U,
++                      GPU_REG_RD32(pGpu, 0x009a0470U),
++                      GPU_REG_RD32(pGpu, 0x0017e318U),
++                      GPU_REG_RD32(pGpu, 0x0017e21cU));
 +        }
          plmStatus = kgspSec2PostblTimingRebuildStockSignature(pGpu, pKernelGsp);
          if (plmStatus != NV_OK)
          {
+@@ -8195,7 +8281,56 @@
+                 NV_PRINTF(LEVEL_ERROR,
+                           "SEC2_DEBUG: static-info AFTER: fb_length=0x%llx last_limit=0x%llx\n",
+                           pGSCI->fb_length, pLastRegion->limit);
+             }
++
++            {
++                NvU32 eccRo       = GPU_REG_RD32(pGpu, 0x00823814U);
++                NvU32 eccRo2      = GPU_REG_RD32(pGpu, 0x00823828U);
++                NvU32 eccFuse     = GPU_REG_RD32(pGpu, 0x00820228U) & 1U;
++                NvU32 eccOvr0     = GPU_REG_RD32(pGpu, 0x0082380cU);
++                NvU32 eccOvr1     = GPU_REG_RD32(pGpu, 0x00823810U);
++                NvU32 eccOvr2     = GPU_REG_RD32(pGpu, 0x0082382cU);
++                NvU32 eccFbpaCtrl = GPU_REG_RD32(pGpu, 0x009a0470U);
++                NvU32 eccLtcg0    = GPU_REG_RD32(pGpu, 0x0017e318U);
++                NvU32 eccLtcg1    = GPU_REG_RD32(pGpu, 0x0017e21cU);
++                NvU32 eccSramLit  = ((eccRo != 0xffffffffU) && ((eccRo & 0xffff0000U) != 0xbadf0000U))
++                                    ? _kgspCmp170hxPopcount(eccRo & 0xec8ef000U) : 0U;
++                NvU32 eccDramRo   = ((eccRo != 0xffffffffU) && ((eccRo & 0xffff0000U) != 0xbadf0000U))
++                                    ? ((eccRo >> 16) & 1U) : 0U;
++                NvU32 eccPt, eccLive = 0U, eccArmed = 0U;
++
++                for (eccPt = 0U; eccPt < 24U; eccPt++)
++                {
++                    NvU32 eccBase = 0x00900000U + eccPt * 0x00004000U;
++                    NvU32 eccCfg1 = GPU_REG_RD32(pGpu, eccBase + 0x0204U);
++                    if (eccCfg1 == 0U || eccCfg1 == 0xffffffffU || (eccCfg1 & 0xffff0000U) == 0xbadf0000U)
++                        continue;
++                    eccLive++;
++                    if (((GPU_REG_RD32(pGpu, eccBase + 0x0470U) & 0x00000041U) == 0x00000041U) &&
++                        ((GPU_REG_RD32(pGpu, eccBase + 0x1004U) & 0x00000200U) == 0x00000200U) &&
++                        ((GPU_REG_RD32(pGpu, eccBase + 0x033cU) & 0x00000003U) == 0x00000003U) &&
++                        ((GPU_REG_RD32(pGpu, eccBase + 0x0084U) & 0x00000001U) == 0x00000001U))
++                    {
++                        eccArmed++;
++                    }
++                }
++
++                NV_PRINTF(LEVEL_ERROR,
++                          "SEC2_DEBUG: CMP ECC post-GSP RO=0x%08x RO2=0x%08x FUSE=%u "
++                          "OVR=0x%08x/0x%08x/0x%08x FBPA_CTRL=0x%08x live_fbpa_armed=%u/%u "
++                          "LTCG=%u/%u sram_ro=%u/13 dram_ro=%u\n",
++                          eccRo, eccRo2, eccFuse, eccOvr0, eccOvr1, eccOvr2, eccFbpaCtrl,
++                          eccArmed, eccLive, eccLtcg0 & 1U, eccLtcg1 & 1U, eccSramLit, eccDramRo);
++                if (eccLive == 0U || eccArmed != eccLive ||
++                    (eccLtcg0 & 1U) == 0U || (eccLtcg1 & 1U) == 0U ||
++                    eccSramLit < 13U || eccDramRo == 0U)
++                {
++                    NV_PRINTF(LEVEL_ERROR,
++                              "SEC2_DEBUG: CMP ECC WARNING: incomplete ECC arm after GSP boot "
++                              "(live_fbpa=%u/%u LTCG=%u/%u sram_ro=%u/13 dram_ro=%u)\n",
++                              eccArmed, eccLive, eccLtcg0 & 1U, eccLtcg1 & 1U, eccSramLit, eccDramRo);
++                }
++            }
+         }
+     }
+ 

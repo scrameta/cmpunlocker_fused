@@ -9,59 +9,152 @@ diff --git a/src/nvidia/arch/nvalloc/unix/src/escape.c b/src/nvidia/arch/nvalloc
  
  #define NV_CTL_DEVICE_ONLY(nv)                 \
  {                                              \
-@@ -834,6 +835,58 @@ NV_STATUS RmIoctl(
+@@ -834,6 +835,151 @@ NV_STATUS RmIoctl(
  
              Nv04ControlWithSecInfo(pApi, secInfo);
  
-+            if (rmapiIsCmp170hxGpu(pApi->hClient, pApi->hObject))
++            if (pApi->cmd == 0x20800157U ||
++                pApi->cmd == 0x2080014bU ||
++                pApi->cmd == 0x2080012fU ||
++                pApi->cmd == 0x20800133U ||
++                pApi->cmd == 0x20803406U)
 +            {
-+                if (pApi->cmd == 0x20800157U)
-+                    pApi->status = NV_OK;
-+                else if (pApi->cmd == 0x2080014bU &&
-+                    pApi->paramsSize == sizeof(NV2080_CTRL_GPU_GET_INFOROM_OBJECT_VERSION_PARAMS) &&
-+                    NvP64_VALUE(pApi->params) != NULL)
++                NvU32 featRo = 0U, featOvr0 = 0U, featOvr1 = 0U, featOvr2 = 0U;
++                NvU32 fbpaCtrl = 0U, ltcg0 = 0U, ltcg1 = 0U;
++                if (rmapiCmp170hxGetEccHwState(pApi->hClient, pApi->hObject,
++                        &featRo, &featOvr0, &featOvr1, &featOvr2,
++                        &fbpaCtrl, &ltcg0, &ltcg1))
 +                {
-+                    NV2080_CTRL_GPU_GET_INFOROM_OBJECT_VERSION_PARAMS iv;
-+                    if (os_memcpy_from_user(&iv, NvP64_VALUE(pApi->params), sizeof(iv)) == NV_OK &&
-+                        iv.objectType[0] == 'E' && iv.objectType[1] == 'C' && iv.objectType[2] == 'C')
++                    NvBool roValid = (featRo != 0U) && (featRo != 0xffffffffU) &&
++                                     ((featRo & 0xffff0000U) != 0xbadf0000U);
++                    NvBool fbpaValid = (fbpaCtrl != 0xffffffffU) &&
++                                       ((fbpaCtrl & 0xffff0000U) != 0xbadf0000U);
++                    NvBool hwDramArmed = fbpaValid && ((fbpaCtrl & 0x41U) == 0x41U);
++                    NvBool hwDramRo = roValid && ((featRo & (1U << 16)) != 0U);
++                    NvU32  hwSramRo = roValid ? (featRo & 0xec8ef000U) : 0U;
++                    NvBool hwAnyEcc = hwDramArmed || hwDramRo || (hwSramRo != 0U);
++
++                    if (hwAnyEcc)
 +                    {
-+                        iv.version = 6; iv.subversion = 16;
-+                        if (os_memcpy_to_user(NvP64_VALUE(pApi->params), &iv, sizeof(iv)) == NV_OK)
-+                            pApi->status = NV_OK;
-+                    }
-+                }
-+                else if (pApi->cmd == 0x2080012fU &&
-+                    pApi->paramsSize == sizeof(NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS) &&
-+                    NvP64_VALUE(pApi->params) != NULL)
-+                {
-+                    NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS *pEcc = portMemAllocNonPaged(sizeof(*pEcc));
-+                    if (pEcc != NULL)
-+                    {
-+                        NvU32 u; portMemSet(pEcc, 0, sizeof(*pEcc));
-+                        for (u = 0; u < NV2080_CTRL_GPU_ECC_UNIT_COUNT; u++)
++                        if (pApi->cmd == 0x20800157U)
 +                        {
-+                            pEcc->units[u].enabled = NV_TRUE;
-+                            pEcc->units[u].supported = NV_TRUE;
-+                            pEcc->units[u].scrubComplete = NV_TRUE;
++                            if (pApi->status != NV_OK)
++                                pApi->status = NV_OK;
 +                        }
-+                        if (os_memcpy_to_user(NvP64_VALUE(pApi->params), pEcc, sizeof(*pEcc)) == NV_OK)
-+                            pApi->status = NV_OK;
-+                        portMemFree(pEcc);
++                        else if (pApi->cmd == 0x2080014bU &&
++                            pApi->status != NV_OK &&
++                            pApi->paramsSize == sizeof(NV2080_CTRL_GPU_GET_INFOROM_OBJECT_VERSION_PARAMS) &&
++                            NvP64_VALUE(pApi->params) != NULL)
++                        {
++                            NV2080_CTRL_GPU_GET_INFOROM_OBJECT_VERSION_PARAMS iv;
++                            if (os_memcpy_from_user(&iv, NvP64_VALUE(pApi->params), sizeof(iv)) == NV_OK &&
++                                iv.objectType[0] == 'E' && iv.objectType[1] == 'C' && iv.objectType[2] == 'C')
++                            {
++                                iv.version = 6; iv.subversion = 16;
++                                if (os_memcpy_to_user(NvP64_VALUE(pApi->params), &iv, sizeof(iv)) == NV_OK)
++                                    pApi->status = NV_OK;
++                            }
++                        }
++                        else if (pApi->cmd == 0x2080012fU &&
++                            pApi->paramsSize == sizeof(NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS) &&
++                            NvP64_VALUE(pApi->params) != NULL)
++                        {
++                            NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS *pEcc = portMemAllocNonPaged(sizeof(*pEcc));
++                            if (pEcc != NULL)
++                            {
++                                NvBool haveExisting = NV_FALSE;
++                                if (pApi->status == NV_OK)
++                                {
++                                    if (os_memcpy_from_user(pEcc, NvP64_VALUE(pApi->params), sizeof(*pEcc)) == NV_OK)
++                                        haveExisting = NV_TRUE;
++                                }
++                                if (!haveExisting)
++                                    portMemSet(pEcc, 0, sizeof(*pEcc));
++
++                                /*
++                                 * Preserve all GSP-RM volatile/aggregate error counters and
++                                 * poison flags; only ensure hardware-confirmed GA100 units
++                                 * report supported/enabled/scrubComplete.
++                                 */
++#define CMP_MARK_ECC_UNIT(idx, cond) do { \
++    if ((cond) && ((idx) < NV2080_CTRL_GPU_ECC_UNIT_COUNT)) { \
++        pEcc->units[(idx)].supported = NV_TRUE; \
++        pEcc->units[(idx)].enabled = NV_TRUE; \
++        pEcc->units[(idx)].scrubComplete = NV_TRUE; \
++    } \
++} while (0)
++                                CMP_MARK_ECC_UNIT(0U  /* FBPA */,
++                                    hwDramArmed || hwDramRo);
++                                CMP_MARK_ECC_UNIT(1U  /* L2 */,
++                                    (roValid && ((featRo & (1U << 15)) != 0U)) ||
++                                    ((featOvr2 & 0x3U) == 0x3U) ||
++                                    ((ltcg0 & 1U) != 0U && (ltcg1 & 1U) != 0U));
++                                CMP_MARK_ECC_UNIT(2U  /* L1 */,
++                                    roValid && ((featRo & (1U << 13)) != 0U));
++                                CMP_MARK_ECC_UNIT(3U  /* SM */,
++                                    roValid && ((featRo & (1U << 12)) != 0U));
++                                CMP_MARK_ECC_UNIT(4U  /* SM_L1_DATA */,
++                                    roValid && ((featRo & (1U << 13)) != 0U));
++                                CMP_MARK_ECC_UNIT(5U  /* SM_L1_TAG */,
++                                    roValid && ((featRo & (1U << 14)) != 0U));
++                                CMP_MARK_ECC_UNIT(6U  /* SM_CBU */,
++                                    roValid && ((featRo & (1U << 17)) != 0U));
++                                CMP_MARK_ECC_UNIT(9U  /* SM_ICACHE */,
++                                    roValid && ((featRo & ((1U << 18) | (1U << 19))) != 0U));
++                                CMP_MARK_ECC_UNIT(10U /* GCC */,
++                                    roValid && ((featRo & (1U << 29)) != 0U));
++                                CMP_MARK_ECC_UNIT(11U /* GPCMMU */,
++                                    roValid && ((featRo & (1U << 31)) != 0U));
++                                CMP_MARK_ECC_UNIT(12U /* HUBMMU_L2TLB */,
++                                    roValid && ((featRo & (1U << 30)) != 0U));
++                                CMP_MARK_ECC_UNIT(13U /* HUBMMU_HUBTLB */,
++                                    roValid && ((featRo & (1U << 30)) != 0U));
++                                CMP_MARK_ECC_UNIT(14U /* HUBMMU_FILLUNIT */,
++                                    roValid && ((featRo & (1U << 30)) != 0U));
++                                CMP_MARK_ECC_UNIT(15U /* GPCCS */,
++                                    roValid && ((featRo & (1U << 27)) != 0U));
++                                CMP_MARK_ECC_UNIT(16U /* FECS */,
++                                    roValid && ((featRo & (1U << 26)) != 0U));
++                                CMP_MARK_ECC_UNIT(17U /* PMU */,
++                                    (featOvr1 != 0xffffffffU) && ((featOvr1 & (0x3U << 14)) == (0x3U << 14)));
++                                CMP_MARK_ECC_UNIT(18U /* SM_RAMS */,
++                                    (roValid && ((featRo & (1U << 23)) != 0U)) ||
++                                    ((featOvr2 != 0xffffffffU) && ((featOvr2 & (0x3U << 2)) == (0x3U << 2))));
++#undef CMP_MARK_ECC_UNIT
++
++                                if (os_memcpy_to_user(NvP64_VALUE(pApi->params), pEcc, sizeof(*pEcc)) == NV_OK)
++                                    pApi->status = NV_OK;
++                                portMemFree(pEcc);
++                            }
++                        }
++                        else if (pApi->cmd == 0x20800133U && pApi->paramsSize >= 8U &&
++                            NvP64_VALUE(pApi->params) != NULL)
++                        {
++                            NvU32 cfg[2] = { 0U, 0U };
++                            NvBool needWrite = (pApi->status != NV_OK);
++                            if (!needWrite &&
++                                os_memcpy_from_user(cfg, NvP64_VALUE(pApi->params), sizeof(cfg)) == NV_OK &&
++                                cfg[0] == 0U)
++                            {
++                                needWrite = NV_TRUE;
++                            }
++                            if (needWrite)
++                            {
++                                cfg[0] = 1U; cfg[1] = 1U;
++                                if (os_memcpy_to_user(NvP64_VALUE(pApi->params), cfg, sizeof(cfg)) == NV_OK)
++                                    pApi->status = NV_OK;
++                            }
++                        }
++                        else if (pApi->cmd == 0x20803406U &&
++                            pApi->status != NV_OK &&
++                            pApi->paramsSize >= 1U &&
++                            NvP64_VALUE(pApi->params) != NULL)
++                        {
++                            NvU8 z = 0;
++                            if (os_memcpy_to_user(NvP64_VALUE(pApi->params), &z, 1) == NV_OK)
++                                pApi->status = NV_OK;
++                        }
 +                    }
-+                }
-+                else if (pApi->cmd == 0x20800133U && pApi->paramsSize >= 8U &&
-+                    NvP64_VALUE(pApi->params) != NULL)
-+                {
-+                    NvU32 cfg[2]; cfg[0] = 1U; cfg[1] = 1U;
-+                    if (os_memcpy_to_user(NvP64_VALUE(pApi->params), cfg, sizeof(cfg)) == NV_OK)
-+                        pApi->status = NV_OK;
-+                }
-+                else if (pApi->cmd == 0x20803406U && pApi->paramsSize >= 1U &&
-+                    NvP64_VALUE(pApi->params) != NULL)
-+                {
-+                    NvU8 z = 0;
-+                    if (os_memcpy_to_user(NvP64_VALUE(pApi->params), &z, 1) == NV_OK)
-+                        pApi->status = NV_OK;
 +                }
 +            }
 +
@@ -71,25 +164,38 @@ diff --git a/src/nvidia/arch/nvalloc/unix/src/escape.c b/src/nvidia/arch/nvalloc
 diff --git a/src/nvidia/inc/kernel/rmapi/exports.h b/src/nvidia/inc/kernel/rmapi/exports.h
 --- a/src/nvidia/inc/kernel/rmapi/exports.h
 +++ b/src/nvidia/inc/kernel/rmapi/exports.h
-@@ -124,4 +124,6 @@ void        Nv04UnmapMemoryDmaWithSecInfo         (NVOS47_PARAMETERS*, API_SECUR
+@@ -124,4 +124,10 @@ void        Nv04UnmapMemoryDmaWithSecInfo         (NVOS47_PARAMETERS*, API_SECUR
  void        Nv04DupObjectWithSecInfo              (NVOS55_PARAMETERS*, API_SECURITY_INFO);
  void        Nv04ShareWithSecInfo                  (NVOS57_PARAMETERS*, API_SECURITY_INFO);
  
 +NvBool      rmapiIsCmp170hxGpu                    (NvHandle hClient, NvHandle hObject);
++NvBool      rmapiCmp170hxGetEccHwState            (NvHandle hClient, NvHandle hObject,
++                                                   NvU32 *pFeatReadout, NvU32 *pFeatOvr0,
++                                                   NvU32 *pFeatOvr1, NvU32 *pFeatOvr2,
++                                                   NvU32 *pFbpaEccCtrl, NvU32 *pLtcg0, NvU32 *pLtcg1);
 +
  #endif // _EXPORTS_H
 diff --git a/src/nvidia/src/kernel/rmapi/control.c b/src/nvidia/src/kernel/rmapi/control.c
 --- a/src/nvidia/src/kernel/rmapi/control.c
 +++ b/src/nvidia/src/kernel/rmapi/control.c
-@@ -43,6 +43,42 @@
+@@ -43,6 +43,82 @@
  #include "ctrl/ctrl2080/ctrl2080tmr.h" // NV2080_CTRL_CMD_TIMER_SCHEDULE
  #include "ctrl/ctrl2080/ctrl2080fb.h" // NV2080_CTRL_CMD_FB_GET_MEM_ALIGNMENT
  
++#include "gpu/gpu_access.h"
++
 +NvBool
-+rmapiIsCmp170hxGpu
++rmapiCmp170hxGetEccHwState
 +(
 +    NvHandle hClient,
-+    NvHandle hObject
++    NvHandle hObject,
++    NvU32   *pFeatReadout,
++    NvU32   *pFeatOvr0,
++    NvU32   *pFeatOvr1,
++    NvU32   *pFeatOvr2,
++    NvU32   *pFbpaEccCtrl,
++    NvU32   *pLtcg0,
++    NvU32   *pLtcg1
 +)
 +{
 +    NV_STATUS  status;
@@ -97,7 +203,15 @@ diff --git a/src/nvidia/src/kernel/rmapi/control.c b/src/nvidia/src/kernel/rmapi
 +    NvBool     bBcResource = NV_FALSE;
 +    OBJGPU    *pGpu = NULL;
 +    NvBool     bApiLockTaken = NV_FALSE;
-+    NvU32      devId = 0;
++    NvBool     bIsCmp = NV_FALSE;
++
++    if (pFeatReadout != NULL) *pFeatReadout = 0U;
++    if (pFeatOvr0    != NULL) *pFeatOvr0    = 0U;
++    if (pFeatOvr1    != NULL) *pFeatOvr1    = 0U;
++    if (pFeatOvr2    != NULL) *pFeatOvr2    = 0U;
++    if (pFbpaEccCtrl != NULL) *pFbpaEccCtrl = 0U;
++    if (pLtcg0       != NULL) *pLtcg0       = 0U;
++    if (pLtcg1       != NULL) *pLtcg1       = 0U;
 +
 +    if (!rmapiLockIsOwner())
 +    {
@@ -112,13 +226,36 @@ diff --git a/src/nvidia/src/kernel/rmapi/control.c b/src/nvidia/src/kernel/rmapi
 +    {
 +        status = gpuGetByHandle(pClient, hObject, &bBcResource, &pGpu);
 +        if (status == NV_OK && pGpu != NULL)
-+            devId = pGpu->idInfo.PCIDeviceID >> 16;
++        {
++            NvU32 devId = pGpu->idInfo.PCIDeviceID >> 16;
++            bIsCmp = (devId == 0x20C2) || (devId == 0x2082);
++            if (bIsCmp && !pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST) && gpuIsGpuFullPower(pGpu))
++            {
++                if (pFeatReadout != NULL) *pFeatReadout = GPU_REG_RD32(pGpu, 0x00823814U);
++                if (pFeatOvr0    != NULL) *pFeatOvr0    = GPU_REG_RD32(pGpu, 0x0082380cU);
++                if (pFeatOvr1    != NULL) *pFeatOvr1    = GPU_REG_RD32(pGpu, 0x00823810U);
++                if (pFeatOvr2    != NULL) *pFeatOvr2    = GPU_REG_RD32(pGpu, 0x0082382cU);
++                if (pFbpaEccCtrl != NULL) *pFbpaEccCtrl = GPU_REG_RD32(pGpu, 0x009a0470U);
++                if (pLtcg0       != NULL) *pLtcg0       = GPU_REG_RD32(pGpu, 0x0017e318U);
++                if (pLtcg1       != NULL) *pLtcg1       = GPU_REG_RD32(pGpu, 0x0017e21cU);
++            }
++        }
 +    }
 +
 +    if (bApiLockTaken)
 +        rmapiLockRelease();
 +
-+    return (devId == 0x20C2) || (devId == 0x2082);
++    return bIsCmp;
++}
++
++NvBool
++rmapiIsCmp170hxGpu
++(
++    NvHandle hClient,
++    NvHandle hObject
++)
++{
++    return rmapiCmp170hxGetEccHwState(hClient, hObject, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 +}
 +
  static NV_STATUS

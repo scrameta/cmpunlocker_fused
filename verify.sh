@@ -138,13 +138,19 @@ if [[ -r /sys/module/nvidia/parameters/cmp_auto ]]; then
         fi
     fi
 fi
-sec2_logs="$(dmesg 2>/dev/null | grep -E 'SEC2_DEBUG|CMP (SW-IFF|fuse|PCIe|BAR1|P2P|P8|HBM)' || true)"
+sec2_logs="$(dmesg 2>/dev/null | grep -E 'SEC2_DEBUG|CMP (SW-IFF|fuse|PCIe|BAR1|P2P|P8|HBM|ECC)' || true)"
 if [[ -n "${sec2_logs}" ]]; then
     ok "dmesg contains CMP unlock logs"
     info "Sample:"
     printf '%s\n' "${sec2_logs}" | tail -n 12 | sed 's/^/  /'
 else
     warn "No SEC2_DEBUG lines in dmesg (logs may have rotated; unlock can still be OK if memory is unlocked)"
+fi
+
+ecc_info="$(nvidia-smi --query-gpu=pci.bus_id,ecc.mode.current,ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total --format=csv,noheader 2>/dev/null || true)"
+if [[ -n "${ecc_info}" ]]; then
+    info "ECC status (BDF, mode, volatile corrected, volatile uncorrected):"
+    printf '%s\n' "${ecc_info}" | sed 's/^/  /'
 fi
 
 if (( ${#GPU_BDFS[@]} >= 2 )); then

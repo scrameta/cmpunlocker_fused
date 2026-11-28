@@ -245,11 +245,12 @@ options nvidia NVreg_RegistryDwords="RmForceEnableGen2=1;RMPcieLinkSpeed=0x15" c
 ### Verification
 
 ```bash
-sudo ./verify.sh                           # Check unlocked VRAM, module options, P8/HBM telemetry, P2P, dmesg, and PCIe link speed
+sudo ./verify.sh                           # Check unlocked VRAM, module options, ECC, P8/HBM telemetry, P2P, dmesg, and PCIe link speed
+sudo ./tools/check-ecc.sh                  # Read-only BAR0 ECC readout, per-FBPA arm state, dmesg CMP ECC logs, and volatile counters
 sudo ./tools/check-p2p.sh                  # Read-only PCIe P2P, IOMMU, ACS, BAR1, and link speed diagnostics
 sudo ./tools/service.sh verify             # Check authoritative live PCIe LnkSta speed & width per GPU
 sudo ./tools/swiff-unlock.sh status        # Show active cmp_* module params, driver binding, and link speed
-sudo dmesg | grep -E 'SEC2_DEBUG|CMP '     # Inspect geometry, SM-RECONFIG activeSMs, SW-IFF, BAR1, P2P, PCIe, P8, and HBM logs
+sudo dmesg | grep -E 'SEC2_DEBUG|CMP '     # Inspect geometry, SM-RECONFIG activeSMs, SW-IFF, BAR1, ECC, P2P, PCIe, P8, and HBM logs
 ```
 
 > **Note on PCIe Gen4 reporting:** `nvidia-smi` caches `LnkCap` from early boot and may display `Gen3` even when the link is trained at `16.0 GT/s`. Use `sudo ./tools/service.sh verify`, `sudo lspci -vv`, or `/sys/bus/pci/devices/<bdf>/current_link_speed` for the authoritative live link speed.
