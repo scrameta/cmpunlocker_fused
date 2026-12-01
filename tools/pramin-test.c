@@ -300,8 +300,69 @@ static void read_pci_diag(const char *bdf, int *enable_out, uint16_t *cmd_out,
     close(fd);
 }
 
+static void write_sysfs_str_quiet(const char *path, const char *val)
+{
+    int fd = open(path, O_WRONLY);
+    if (fd < 0)
+        return;
+    size_t len = strlen(val);
+    if (write(fd, val, len) < 0) {
+        /* best-effort; some bridges/attributes are read-only */
+    }
+    close(fd);
+}
+
+static void read_sysfs_str(const char *path, char *out, size_t out_len)
+{
+    snprintf(out, out_len, "?");
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return;
+    ssize_t n = read(fd, out, out_len - 1);
+    close(fd);
+    if (n <= 0) {
+        snprintf(out, out_len, "?");
+        return;
+    }
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' '))
+        out[--n] = '\0';
+}
+
+static void pin_pci_power_on(const char *bdf)
+{
+    char dev_link[256];
+    char resolved[PATH_MAX];
+    snprintf(dev_link, sizeof(dev_link), "/sys/bus/pci/devices/%s", bdf);
+    if (!realpath(dev_link, resolved))
+        snprintf(resolved, sizeof(resolved), "%s", dev_link);
+
+    /* Pin GPU and any parent PCIe bridge(s) to D0 (power/control=on, d3cold_allowed=0). */
+    char cur[PATH_MAX];
+    snprintf(cur, sizeof(cur), "%s", resolved);
+    for (int depth = 0; depth < 6; depth++) {
+        char p_ctrl[PATH_MAX + 32];
+        char p_d3[PATH_MAX + 32];
+        if (snprintf(p_ctrl, sizeof(p_ctrl), "%s/power/control", cur) < (int)sizeof(p_ctrl))
+            write_sysfs_str_quiet(p_ctrl, "on\n");
+        if (snprintf(p_d3, sizeof(p_d3), "%s/d3cold_allowed", cur) < (int)sizeof(p_d3))
+            write_sysfs_str_quiet(p_d3, "0\n");
+
+        char *slash = strrchr(cur, '/');
+        if (!slash || slash == cur)
+            break;
+        *slash = '\0';
+        /* Stop once we climb past the PCI root bus (pci0000:xx). */
+        if (strstr(cur, "/pci") == NULL)
+            break;
+    }
+}
+
 static void ensure_pci_mem_enabled(const char *bdf)
 {
+    /* Prevent Linux PCI runtime PM from putting the unbound GPU into D3hot/D3cold mid-MMIO. */
+    pin_pci_power_on(bdf);
+
     char path[256], buf[32];
     snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/enable", bdf);
     int efd = open(path, O_RDWR);
@@ -524,10 +585,16 @@ static int cmd_audit(const dev_ctx_t *ctx, const char *bdf)
     uint32_t lmr_scale = lmr & 0x0fU;
     uint64_t lmr_mib   = (lmr_scale < 24U) ? ((uint64_t)lmr_mag << lmr_scale) : 0ULL;
 
+    char pm_ctrl[32], pm_stat[32], pbuf[256];
+    snprintf(pbuf, sizeof(pbuf), "/sys/bus/pci/devices/%s/power/control", bdf);
+    read_sysfs_str(pbuf, pm_ctrl, sizeof(pm_ctrl));
+    snprintf(pbuf, sizeof(pbuf), "/sys/bus/pci/devices/%s/power/runtime_status", bdf);
+    read_sysfs_str(pbuf, pm_stat, sizeof(pm_stat));
+
     printf("=== GA100 / CMP 170HX Driverless Register Audit (%s) ===\n", bdf);
     printf("  Driver binding        : %s\n", drv);
-    printf("  PCI state             : enable=%d CMD=0x%04x STA=0x%04x PMCSR=0x%04x(D%u) BAR0=0x%08x\n",
-           pci_en, pci_cmd, pci_sta, pci_pmcsr, (unsigned)(pci_pmcsr & 0x3U), pci_bar0);
+    printf("  PCI state             : enable=%d CMD=0x%04x STA=0x%04x PMCSR=0x%04x(D%u) BAR0=0x%08x pm=%s/%s\n",
+           pci_en, pci_cmd, pci_sta, pci_pmcsr, (unsigned)(pci_pmcsr & 0x3U), pci_bar0, pm_ctrl, pm_stat);
     printf("  PMC_BOOT_0  (0x000000): 0x%08x %s\n",
            boot0, (boot0 == 0x170000a1U) ? "(GA100 OK)" : "(unexpected chip ID)");
     printf("  PMC_ENABLE  (0x000200): 0x%08x  PMC_DEV_EN(0x000600)=0x%08x\n", pmc_en, pmc_dev);
@@ -642,9 +709,14 @@ static int cmd_probe(dev_ctx_t *ctx, const char *bdf)
     int pci_en = -1;
     uint16_t pci_cmd = 0, pci_sta = 0, pci_pmcsr = 0xffffU;
     uint32_t pci_bar0 = 0;
+    char pm_ctrl[32], pm_stat[32], pbuf[256];
     read_pci_diag(bdf, &pci_en, &pci_cmd, &pci_sta, &pci_pmcsr, &pci_bar0);
-    printf("  PCI: enable=%d CMD=0x%04x STA=0x%04x PMCSR=0x%04x(D%u) BAR0=0x%08x\n",
-           pci_en, pci_cmd, pci_sta, pci_pmcsr, (unsigned)(pci_pmcsr & 0x3U), pci_bar0);
+    snprintf(pbuf, sizeof(pbuf), "/sys/bus/pci/devices/%s/power/control", bdf);
+    read_sysfs_str(pbuf, pm_ctrl, sizeof(pm_ctrl));
+    snprintf(pbuf, sizeof(pbuf), "/sys/bus/pci/devices/%s/power/runtime_status", bdf);
+    read_sysfs_str(pbuf, pm_stat, sizeof(pm_stat));
+    printf("  PCI: enable=%d CMD=0x%04x STA=0x%04x PMCSR=0x%04x(D%u) BAR0=0x%08x pm=%s/%s\n",
+           pci_en, pci_cmd, pci_sta, pci_pmcsr, (unsigned)(pci_pmcsr & 0x3U), pci_bar0, pm_ctrl, pm_stat);
     printf("  PMC: BOOT_0=0x%08x ENABLE(0x200)=0x%08x DEV_EN(0x600)=0x%08x\n",
            bar0_rd32(ctx, REG_PMC_BOOT_0),
            bar0_rd32(ctx, REG_PMC_ENABLE),

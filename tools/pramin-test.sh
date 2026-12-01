@@ -84,6 +84,24 @@ has_bdf_arg() {
     return 1
 }
 
+pin_pci_power_on() {
+    local bdf="$1"
+    local dev_path
+    dev_path="$(readlink -f "/sys/bus/pci/devices/${bdf}" 2>/dev/null || echo "/sys/bus/pci/devices/${bdf}")"
+    local cur="${dev_path}"
+    local depth=0
+    while [[ -n "${cur}" && "${cur}" == */pci* && "${depth}" -lt 6 ]]; do
+        if [[ -w "${cur}/d3cold_allowed" ]]; then
+            echo 0 > "${cur}/d3cold_allowed" 2>/dev/null || true
+        fi
+        if [[ -w "${cur}/power/control" ]]; then
+            echo on > "${cur}/power/control" 2>/dev/null || true
+        fi
+        cur="${cur%/*}"
+        depth=$((depth + 1))
+    done
+}
+
 unload_nvidia() {
     systemctl stop nvidia-persistenced 2>/dev/null || true
     systemctl stop nvidia-fabricmanager 2>/dev/null || true
@@ -164,6 +182,9 @@ cmd_stage() {
         die "${nv_ko} does not have cmp_test_80gb. Rebuild/install cmpunlocker_fused first: sudo ./install.sh --profile=10gb"
     fi
 
+    info "Pinning PCI runtime PM to D0 (power/control=on, d3cold_allowed=0) on ${bdf}..."
+    pin_pci_power_on "${bdf}"
+
     info "Unloading any loaded NVIDIA modules..."
     unload_nvidia
 
@@ -196,8 +217,13 @@ cmd_stage() {
     dmesg | grep -E '80GB-TEST|POST-WRITE|SEC2_DEBUG: PLMs' | tail -n 25 || true
     echo ""
 
+    # Pin power/control=on BEFORE unloading nvidia so Linux PCI runtime PM does not
+    # drop the unbound GPU into D3hot/D3cold during or immediately after rmmod.
+    pin_pci_power_on "${bdf}"
+
     info "Unloading nvidia modules WITHOUT FLR..."
     unload_nvidia
+    pin_pci_power_on "${bdf}"
 
     ok "GPU ${bdf} is now unbound (driverless). Auditing live hardware registers:"
     "${BIN}" audit --bdf "${bdf}"
@@ -234,6 +260,7 @@ cmd_suite() {
     done
 
     [[ -n "${bdf}" ]] || bdf="$(detect_10gb_bdf)"
+    pin_pci_power_on "${bdf}"
 
     echo "================================================================"
     echo " 1/5  DRIVERLESS REGISTER AUDIT & PRAMIN PROBE (${bdf})"
@@ -303,12 +330,14 @@ cmd_reset() {
         die "${bdf} is still bound to a driver; unload/unbind first"
     fi
 
+    pin_pci_power_on "${bdf}"
     info "Issuing bare-metal FLR on ${bdf} to revert volatile registers to stock..."
     if [[ -w "/sys/bus/pci/devices/${bdf}/reset_method" ]]; then
         echo flr > "/sys/bus/pci/devices/${bdf}/reset_method"
     fi
     echo 1 > "/sys/bus/pci/devices/${bdf}/reset"
     sleep 0.3
+    pin_pci_power_on "${bdf}"
     ok "FLR complete. Post-reset audit:"
     "${BIN}" audit --bdf "${bdf}"
 }
