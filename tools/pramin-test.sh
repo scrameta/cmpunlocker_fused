@@ -90,13 +90,43 @@ unload_nvidia() {
     if grep -q '^nvidia' /proc/modules; then
         local mod
         for mod in nvidia_drm nvidia_uvm nvidia_modeset nvidia; do
-            modprobe -r "${mod}" 2>/dev/null || true
+            modprobe -r "${mod}" 2>/dev/null || rmmod "${mod}" 2>/dev/null || true
         done
         sleep 0.5
     fi
     if grep -q '^nvidia ' /proc/modules; then
         die "Could not unload nvidia kernel module (is a display server or CUDA process holding /dev/nvidia*?)"
     fi
+}
+
+resolve_patched_nvidia_ko() {
+    local kver cand
+    kver="$(uname -r)"
+    cand="/lib/modules/${kver}/updates/cmpunlocker/nvidia.ko"
+    if [[ -f "${cand}" ]]; then
+        echo "${cand}"
+        return 0
+    fi
+    modinfo -n nvidia 2>/dev/null || true
+}
+
+load_nvidia_with_params() {
+    local nv_ko="$1"
+    shift
+    if modprobe nvidia "$@" 2>/dev/null; then
+        return 0
+    fi
+    info "modprobe nvidia blocked (e.g. blacklisted); loading ${nv_ko} directly via insmod..."
+    local deps dep
+    deps="$(modinfo -F depends "${nv_ko}" 2>/dev/null || true)"
+    if [[ -n "${deps}" ]]; then
+        IFS=',' read -ra dep_arr <<< "${deps}"
+        for dep in "${dep_arr[@]}"; do
+            [[ -n "${dep}" ]] || continue
+            modprobe "${dep}" 2>/dev/null || true
+        done
+    fi
+    insmod "${nv_ko}" "$@"
 }
 
 cmd_stage() {
@@ -125,16 +155,20 @@ cmd_stage() {
     [[ -n "${bdf}" ]] || bdf="$(detect_10gb_bdf)"
     [[ -d "/sys/bus/pci/devices/${bdf}" ]] || die "PCI device ${bdf} not found"
 
-    info "Checking patched nvidia.ko supports cmp_test_80gb..."
-    if ! modinfo -p nvidia 2>/dev/null | grep -q '^cmp_test_80gb:'; then
-        die "Installed nvidia.ko does not have cmp_test_80gb. Rebuild/install cmpunlocker_fused first: sudo ./install.sh --profile=10gb"
+    local nv_ko
+    nv_ko="$(resolve_patched_nvidia_ko)"
+    [[ -n "${nv_ko}" && -f "${nv_ko}" ]] || die "Could not locate installed nvidia.ko"
+
+    info "Checking patched ${nv_ko} supports cmp_test_80gb..."
+    if ! modinfo -p "${nv_ko}" 2>/dev/null | grep -q '^cmp_test_80gb:'; then
+        die "${nv_ko} does not have cmp_test_80gb. Rebuild/install cmpunlocker_fused first: sudo ./install.sh --profile=10gb"
     fi
 
     info "Unloading any loaded NVIDIA modules..."
     unload_nvidia
 
     info "Staging volatile 80 GiB geometry on ${bdf} (cmp_test_80gb=1 cmp_test_80gb_decode=${decode})..."
-    modprobe nvidia \
+    load_nvidia_with_params "${nv_ko}" \
         cmp_auto=0 \
         cmp_unlock_sm=0 \
         cmp_unlock_vram=0 \
