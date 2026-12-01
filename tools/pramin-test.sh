@@ -43,7 +43,7 @@ Commands:
       Issue bare-metal FLR on the unbound GPU to revert all volatile registers
       back to stock, then audit.
 
-  audit | sparse | dense | refresh | set-decode [args...]
+  audit | probe | sparse | dense | refresh | set-decode [args...]
       Pass through directly to pramin-test (auto-detects 10de:2082 BDF if
       --bdf is omitted).
 EOF
@@ -236,9 +236,11 @@ cmd_suite() {
     [[ -n "${bdf}" ]] || bdf="$(detect_10gb_bdf)"
 
     echo "================================================================"
-    echo " 1/5  DRIVERLESS REGISTER AUDIT (${bdf})"
+    echo " 1/5  DRIVERLESS REGISTER AUDIT & PRAMIN PROBE (${bdf})"
     echo "================================================================"
     "${BIN}" audit --bdf "${bdf}"
+    echo ""
+    "${BIN}" probe --bdf "${bdf}"
 
     echo ""
     echo "================================================================"
@@ -324,7 +326,7 @@ case "${1:-}" in
         shift
         cmd_reset "$@"
         ;;
-    audit|sparse|dense|refresh|set-decode)
+    audit|probe|sparse|dense|refresh|set-decode)
         cmd="$1"
         shift
         if ! has_bdf_arg "$@"; then

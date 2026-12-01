@@ -32,20 +32,39 @@
 /* BAR0 registers (GA100 / CMP 170HX) */
 #define BAR0_MAP_SIZE            (16UL << 20)
 #define REG_PMC_BOOT_0           0x00000000U
+#define REG_PMC_ENABLE           0x00000200U
+#define REG_PMC_DEVICE_ENABLE_0  0x00000600U
+#define REG_PBUS_SW_SCRATCH_0    0x00001400U
 #define REG_BAR0_WINDOW          0x00001700U
 #define REG_THERM_TSENSOR        0x00020460U
-#define REG_MMU_LMR              0x00100ce0U
 #define REG_FBHUB_NUM_LTCS       0x00100800U
-#define REG_MMU_NUM_LTCS         0x00100ec0U
 #define REG_FBHUB_GEO_PLM        0x00100b10U
+#define REG_FBHUB_NISO_FLUSH     0x00100c10U
+#define REG_FBHUB_ACCESS         0x00100c80U
+#define REG_MMU_LMR              0x00100ce0U
+#define REG_MMU_NUM_LTCS         0x00100ec0U
+#define REG_PRI_ERR_ADR          0x00122120U
+#define REG_PRI_ERR_CODE         0x00122128U
+#define REG_PRI_ERR_INFO         0x0012212cU
 #define REG_LTC_DECODE           0x0017e2a0U
 #define REG_LTC_DECODE_1         0x0017e2a4U
+#define REG_VPR_PLM              0x001fa7c0U
 #define REG_WPR_PLM              0x001fa7c4U
+#define REG_LOCK_PLM             0x001fa7c8U
 #define REG_WPR_CFG_PLM          0x001fa7ccU
+#define REG_MMU_PLM_D0           0x001fa7d0U
+#define REG_MMU_1FA800           0x001fa800U
+#define REG_VPR_LO               0x001fa804U
+#define REG_VPR_HI               0x001fa808U
+#define REG_VPR_CYA              0x001fa80cU
+#define REG_WPR_ALLOW_RD         0x001fa814U
+#define REG_WPR_ALLOW_WR         0x001fa818U
 #define REG_WPR1_LO              0x001fa81cU
 #define REG_WPR1_HI              0x001fa820U
 #define REG_WPR2_LO              0x001fa824U
 #define REG_WPR2_HI              0x001fa828U
+#define REG_LOCK_LO              0x001fa82cU
+#define REG_LOCK_HI              0x001fa830U
 #define REG_PRAMIN_BASE          0x00700000U
 #define PRAMIN_WINDOW_SIZE       (1ULL << 20)
 #define REG_FEAT_OVR_PLM         0x00823804U
@@ -84,6 +103,7 @@ typedef struct {
     bool is_mock;
     bool writable;
     uint32_t saved_bar0_win;
+    uint32_t bar0_win_upper;
     bool has_saved_win;
     uint64_t cur_win_base;
 } dev_ctx_t;
@@ -100,6 +120,20 @@ static void handle_signal(int sig)
 static inline bool reg_readable(uint32_t v)
 {
     return (v != 0xffffffffU) && ((v & 0xffff0000U) != 0xbadf0000U);
+}
+
+/*
+ * For Privilege Level Mask (PLM) registers, 0xffffffff is the normal fully
+ * PL0-open state (all read/write/source protection bits enabled) once BAR0
+ * liveness has already been established via PMC_BOOT_0.
+ */
+static inline bool plm_is_open(uint32_t v)
+{
+    if (v == 0xffffffffU)
+        return true;
+    if ((v & 0xffff0000U) == 0xbadf0000U)
+        return false;
+    return ((v >> 4) & 1U) != 0U;
 }
 
 static inline uint32_t bar0_rd32(const dev_ctx_t *ctx, uint32_t off)
@@ -145,8 +179,8 @@ static void pramin_set_window(dev_ctx_t *ctx, uint64_t phys_addr)
         return;
     }
     if (win_base != ctx->cur_win_base) {
-        /* TARGET[25:24]=0 (VID_MEM), BASE[23:0]=(phys_addr >> 16) */
-        uint32_t win_reg = (uint32_t)((win_base >> 16) & 0x00ffffffU);
+        /* Preserve upper bits [31:26], set TARGET[25:24]=0 (VID_MEM), BASE[23:0]=(phys_addr >> 16) */
+        uint32_t win_reg = ctx->bar0_win_upper | (uint32_t)((win_base >> 16) & 0x00ffffffU);
         bar0_wr32(ctx, REG_BAR0_WINDOW, win_reg);
         (void)bar0_rd32(ctx, REG_BAR0_WINDOW); /* posted-write fence */
         ctx->cur_win_base = win_base;
@@ -209,9 +243,76 @@ static bool check_driver_bound(const char *bdf, char *drv_out, size_t drv_len)
     return true;
 }
 
+static void read_pci_diag(const char *bdf, int *enable_out, uint16_t *cmd_out,
+                          uint16_t *status_out, uint16_t *pmcsr_out, uint32_t *bar0_out)
+{
+    *enable_out = -1;
+    *cmd_out = 0;
+    *status_out = 0;
+    *pmcsr_out = 0xffffU;
+    *bar0_out = 0;
+
+    char path[256], buf[32];
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/enable", bdf);
+    int efd = open(path, O_RDONLY);
+    if (efd >= 0) {
+        ssize_t n = read(efd, buf, sizeof(buf) - 1);
+        if (n > 0) {
+            buf[n] = '\0';
+            *enable_out = atoi(buf);
+        }
+        close(efd);
+    }
+
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/config", bdf);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return;
+    if (pread(fd, cmd_out, sizeof(*cmd_out), 0x04) != (ssize_t)sizeof(*cmd_out))
+        *cmd_out = 0;
+    if (pread(fd, status_out, sizeof(*status_out), 0x06) != (ssize_t)sizeof(*status_out))
+        *status_out = 0;
+    if (pread(fd, bar0_out, sizeof(*bar0_out), 0x10) != (ssize_t)sizeof(*bar0_out))
+        *bar0_out = 0;
+
+    uint8_t cap = 0;
+    if (pread(fd, &cap, 1, 0x34) == 1) {
+        for (int hops = 0; hops < 48 && cap >= 0x40U; hops++) {
+            uint8_t hdr[2] = {0, 0};
+            if (pread(fd, hdr, 2, cap) != 2)
+                break;
+            if (hdr[0] == 0x01U) { /* PCI Power Management Capability */
+                if (pread(fd, pmcsr_out, sizeof(*pmcsr_out), cap + 4U) != (ssize_t)sizeof(*pmcsr_out))
+                    *pmcsr_out = 0xffffU;
+                break;
+            }
+            if (hdr[1] == cap)
+                break;
+            cap = hdr[1];
+        }
+    }
+    close(fd);
+}
+
 static void ensure_pci_mem_enabled(const char *bdf)
 {
-    char path[256];
+    char path[256], buf[32];
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/enable", bdf);
+    int efd = open(path, O_RDWR);
+    if (efd >= 0) {
+        ssize_t n = read(efd, buf, sizeof(buf) - 1);
+        int en = 0;
+        if (n > 0) {
+            buf[n] = '\0';
+            en = atoi(buf);
+        }
+        if (en == 0) {
+            if (pwrite(efd, "1\n", 2, 0) < 0)
+                fprintf(stderr, "WARNING: failed to write 1 to %s: %s\n", path, strerror(errno));
+        }
+        close(efd);
+    }
+
     snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/config", bdf);
     int fd = open(path, O_RDWR);
     if (fd < 0)
@@ -313,6 +414,7 @@ static int open_device(dev_ctx_t *ctx, const char *bdf, const char *mock_file,
 
     if (writable) {
         ctx->saved_bar0_win = bar0_rd32(ctx, REG_BAR0_WINDOW);
+        ctx->bar0_win_upper = ctx->saved_bar0_win & ~0x03ffffffU;
         ctx->has_saved_win = true;
     }
     g_active_ctx = ctx;
@@ -379,7 +481,15 @@ static int cmd_audit(const dev_ctx_t *ctx, const char *bdf)
 
     char drv[64];
     check_driver_bound(bdf, drv, sizeof(drv));
+    int pci_en = -1;
+    uint16_t pci_cmd = 0, pci_sta = 0, pci_pmcsr = 0xffffU;
+    uint32_t pci_bar0 = 0;
+    read_pci_diag(bdf, &pci_en, &pci_cmd, &pci_sta, &pci_pmcsr, &pci_bar0);
+
     uint32_t boot0 = bar0_rd32(ctx, REG_PMC_BOOT_0);
+    uint32_t pmc_en = bar0_rd32(ctx, REG_PMC_ENABLE);
+    uint32_t pmc_dev = bar0_rd32(ctx, REG_PMC_DEVICE_ENABLE_0);
+    uint32_t bar0_win = bar0_rd32(ctx, REG_BAR0_WINDOW);
     uint32_t cfg0  = bar0_rd32(ctx, REG_FBPA_CFG0_BCAST);
     uint32_t cfg1  = bar0_rd32(ctx, REG_FBPA_CFG1_BCAST);
     uint32_t cst_b = bar0_rd32(ctx, REG_FBPA_CSTATUS_BCAST);
@@ -389,8 +499,17 @@ static int cmd_audit(const dev_ctx_t *ctx, const char *bdf)
     uint32_t cfg4  = bar0_rd32(ctx, REG_FBPA_CONFIG4_BCAST);
     uint32_t train = bar0_rd32(ctx, REG_FBPA_TRAINING_STATUS);
     uint32_t ecc   = bar0_rd32(ctx, REG_FBPA_ECC_CTRL);
+    uint32_t vpr_lo  = bar0_rd32(ctx, REG_VPR_LO);
+    uint32_t vpr_hi  = bar0_rd32(ctx, REG_VPR_HI);
+    uint32_t vpr_cya = bar0_rd32(ctx, REG_VPR_CYA);
+    uint32_t wpr_ard = bar0_rd32(ctx, REG_WPR_ALLOW_RD);
+    uint32_t wpr_awr = bar0_rd32(ctx, REG_WPR_ALLOW_WR);
+    uint32_t wpr1_lo = bar0_rd32(ctx, REG_WPR1_LO);
+    uint32_t wpr1_hi = bar0_rd32(ctx, REG_WPR1_HI);
     uint32_t wpr2_lo = bar0_rd32(ctx, REG_WPR2_LO);
     uint32_t wpr2_hi = bar0_rd32(ctx, REG_WPR2_HI);
+    uint32_t lock_lo = bar0_rd32(ctx, REG_LOCK_LO);
+    uint32_t lock_hi = bar0_rd32(ctx, REG_LOCK_HI);
     double temp_c = 0.0;
     bool has_temp = read_temp_c(ctx, &temp_c);
 
@@ -400,8 +519,14 @@ static int cmd_audit(const dev_ctx_t *ctx, const char *bdf)
 
     printf("=== GA100 / CMP 170HX Driverless Register Audit (%s) ===\n", bdf);
     printf("  Driver binding        : %s\n", drv);
+    printf("  PCI state             : enable=%d CMD=0x%04x STA=0x%04x PMCSR=0x%04x(D%u) BAR0=0x%08x\n",
+           pci_en, pci_cmd, pci_sta, pci_pmcsr, (unsigned)(pci_pmcsr & 0x3U), pci_bar0);
     printf("  PMC_BOOT_0  (0x000000): 0x%08x %s\n",
            boot0, (boot0 == 0x170000a1U) ? "(GA100 OK)" : "(unexpected chip ID)");
+    printf("  PMC_ENABLE  (0x000200): 0x%08x  PMC_DEV_EN(0x000600)=0x%08x\n", pmc_en, pmc_dev);
+    printf("  BAR0_WINDOW (0x001700): 0x%08x  (TARGET=%u BASE=0x%06x -> 0x%010" PRIx64 ")\n",
+           bar0_win, (bar0_win >> 24) & 0x3U, bar0_win & 0x00ffffffU,
+           (uint64_t)(bar0_win & 0x00ffffffU) << 16);
     if (has_temp)
         printf("  GPU die temp(0x020460): %.2f C\n", temp_c);
     else
@@ -423,14 +548,26 @@ static int cmd_audit(const dev_ctx_t *ctx, const char *bdf)
            bar0_rd32(ctx, REG_FBHUB_NUM_LTCS),
            bar0_rd32(ctx, REG_MMU_NUM_LTCS),
            bar0_rd32(ctx, REG_FBPA_NUM_ACTIVE));
+    printf("  FBHUB_ACCESS(0x100c80): 0x%08x  NISO_FLUSH(0x100c10)=0x%08x\n",
+           bar0_rd32(ctx, REG_FBHUB_ACCESS),
+           bar0_rd32(ctx, REG_FBHUB_NISO_FLUSH));
     printf("  FBPA_CONFIG4(0x9a02a0): 0x%08x  (tREFI=0x%x%s)\n",
            cfg4, cfg4 & 0x7fffU,
            ((cfg4 & 0x7fffU) == 0x33U) ? " stock" :
            ((cfg4 & 0x7fffU) == 0x1aU) ? " doubled-refresh" : "");
     printf("  TRAIN_STATUS(0x9a0974): 0x%08x  ECC_CTRL(0x9a0470)=0x%08x\n", train, ecc);
-    printf("  WPR2 lo/hi            : 0x%08x / 0x%08x %s\n",
+    printf("  MMU Regions : 1FA800=0x%08x  WPR_ALLOW(rd/wr)=0x%08x/0x%08x\n",
+           bar0_rd32(ctx, REG_MMU_1FA800), wpr_ard, wpr_awr);
+    printf("  VPR  lo/hi/c: 0x%08x / 0x%08x / 0x%08x\n", vpr_lo, vpr_hi, vpr_cya);
+    printf("  WPR1 lo/hi  : 0x%08x / 0x%08x\n", wpr1_lo, wpr1_hi);
+    printf("  WPR2 lo/hi  : 0x%08x / 0x%08x %s\n",
            wpr2_lo, wpr2_hi,
            (wpr2_hi == 0U || wpr2_lo > wpr2_hi) ? "(DOWN - PRAMIN unobstructed)" : "(UP - WARNING: may block PRAMIN!)");
+    printf("  LOCK lo/hi  : 0x%08x / 0x%08x\n", lock_lo, lock_hi);
+    printf("  PRI_ERR     : adr=0x%08x code=0x%08x info=0x%08x\n",
+           bar0_rd32(ctx, REG_PRI_ERR_ADR),
+           bar0_rd32(ctx, REG_PRI_ERR_CODE),
+           bar0_rd32(ctx, REG_PRI_ERR_INFO));
 
     printf("\nPrivilege Level Masks (bit 4 = PL0 write):\n");
     static const struct { uint32_t addr; const char *name; } plms[] = {
@@ -440,8 +577,11 @@ static int cmd_audit(const dev_ctx_t *ctx, const char *bdf)
         { REG_FBPA_GEO_PLM_3, "FBPA_GEO_PLM_3 " },
         { REG_FBPA_CONFIG_PLM,"FBPA_CONFIG_PLM" },
         { REG_FBHUB_GEO_PLM,  "FBHUB_GEO_PLM  " },
+        { REG_VPR_PLM,        "VPR_PLM        " },
         { REG_WPR_PLM,        "WPR/LMR_PLM    " },
+        { REG_LOCK_PLM,       "LOCK_PLM       " },
         { REG_WPR_CFG_PLM,    "WPR_CFG_PLM    " },
+        { REG_MMU_PLM_D0,     "MMU_PLM_D0     " },
         { REG_FEAT_OVR_PLM,   "FEAT_OVR_PLM   " },
         { REG_SEC2_RESET_PLM, "SEC2_RESET_PLM " },
     };
@@ -449,7 +589,7 @@ static int cmd_audit(const dev_ctx_t *ctx, const char *bdf)
         uint32_t v = bar0_rd32(ctx, plms[i].addr);
         printf("  %s (0x%06x): 0x%08x  [%s]\n",
                plms[i].name, plms[i].addr, v,
-               (reg_readable(v) && ((v >> 4) & 1U)) ? "PL0-OPEN" : "LOCKED");
+               plm_is_open(v) ? "PL0-OPEN" : "LOCKED");
     }
 
     uint32_t live = 0, cnt4g = 0;
@@ -475,6 +615,108 @@ static int cmd_audit(const dev_ctx_t *ctx, const char *bdf)
     printf("Summary: %u/24 live FBPAs, %u at 4096 MiB (0x1000), CSTATUS sum = %" PRIu64 " MiB (%.2f GiB)\n",
            live, cnt4g, total_mib, (double)total_mib / 1024.0);
     return 0;
+}
+
+static int cmd_probe(dev_ctx_t *ctx, const char *bdf)
+{
+    if (ctx->is_mock) {
+        uint64_t orig = pramin_rd64(ctx, 0);
+        uint64_t pat = 0x5a5a170aa5a5beefULL;
+        pramin_wr64(ctx, 0, pat);
+        uint64_t rd = pramin_rd64(ctx, 0);
+        pramin_wr64(ctx, 0, orig);
+        printf("MOCK PRAMIN probe @ 0x0: wrote=0x%016" PRIx64 " read=0x%016" PRIx64 " -> %s\n",
+               pat, rd, (rd == pat) ? "OK" : "FAIL");
+        return (rd == pat) ? 0 : 1;
+    }
+
+    printf("=== BAR0 & PRAMIN Path Diagnostic Probe (%s) ===\n", bdf);
+
+    int pci_en = -1;
+    uint16_t pci_cmd = 0, pci_sta = 0, pci_pmcsr = 0xffffU;
+    uint32_t pci_bar0 = 0;
+    read_pci_diag(bdf, &pci_en, &pci_cmd, &pci_sta, &pci_pmcsr, &pci_bar0);
+    printf("  PCI: enable=%d CMD=0x%04x STA=0x%04x PMCSR=0x%04x(D%u) BAR0=0x%08x\n",
+           pci_en, pci_cmd, pci_sta, pci_pmcsr, (unsigned)(pci_pmcsr & 0x3U), pci_bar0);
+    printf("  PMC: BOOT_0=0x%08x ENABLE(0x200)=0x%08x DEV_EN(0x600)=0x%08x\n",
+           bar0_rd32(ctx, REG_PMC_BOOT_0),
+           bar0_rd32(ctx, REG_PMC_ENABLE),
+           bar0_rd32(ctx, REG_PMC_DEVICE_ENABLE_0));
+    printf("  MMU: LMR=0x%08x WPR_ALLOW=0x%08x/0x%08x VPR=%08x/%08x/%08x WPR1=%08x/%08x WPR2=%08x/%08x LOCK=%08x/%08x\n",
+           bar0_rd32(ctx, REG_MMU_LMR),
+           bar0_rd32(ctx, REG_WPR_ALLOW_RD), bar0_rd32(ctx, REG_WPR_ALLOW_WR),
+           bar0_rd32(ctx, REG_VPR_LO), bar0_rd32(ctx, REG_VPR_HI), bar0_rd32(ctx, REG_VPR_CYA),
+           bar0_rd32(ctx, REG_WPR1_LO), bar0_rd32(ctx, REG_WPR1_HI),
+           bar0_rd32(ctx, REG_WPR2_LO), bar0_rd32(ctx, REG_WPR2_HI),
+           bar0_rd32(ctx, REG_LOCK_LO), bar0_rd32(ctx, REG_LOCK_HI));
+
+    /* 1. Test BAR0 MMIO register write/readback via PBUS_SW_SCRATCH(0) */
+    uint32_t orig_scr = bar0_rd32(ctx, REG_PBUS_SW_SCRATCH_0);
+    uint32_t test_scr = (orig_scr == 0x170a5a5aU) ? 0x170aa5a5U : 0x170a5a5aU;
+    bar0_wr32(ctx, REG_PBUS_SW_SCRATCH_0, test_scr);
+    uint32_t rb_scr = bar0_rd32(ctx, REG_PBUS_SW_SCRATCH_0);
+    bar0_wr32(ctx, REG_PBUS_SW_SCRATCH_0, orig_scr);
+    printf("\n1) BAR0 register write test (PBUS_SW_SCRATCH 0x1400):\n");
+    printf("   orig=0x%08x wrote=0x%08x readback=0x%08x -> %s\n",
+           orig_scr, test_scr, rb_scr, (rb_scr == test_scr) ? "PASS" : "FAIL (BAR0 writes not landing!)");
+
+    /* 2. Test BAR0_WINDOW (0x1700) latch */
+    printf("\n2) NV_PBUS_BAR0_WINDOW (0x1700) latch test (initial=0x%08x upper=0x%08x):\n",
+           ctx->saved_bar0_win, ctx->bar0_win_upper);
+    static const uint32_t win_tests[] = { 0x00000000U, 0x00000010U, 0x000a0000U, 0x0013ff00U };
+    bool win_ok = true;
+    for (size_t i = 0; i < sizeof(win_tests) / sizeof(win_tests[0]); i++) {
+        uint32_t w = ctx->bar0_win_upper | win_tests[i];
+        bar0_wr32(ctx, REG_BAR0_WINDOW, w);
+        uint32_t r = bar0_rd32(ctx, REG_BAR0_WINDOW);
+        bool match = ((r & 0x03ffffffU) == win_tests[i]);
+        if (!match) win_ok = false;
+        printf("   write=0x%08x -> read=0x%08x (%s)\n", w, r, match ? "OK" : "MISMATCH");
+    }
+
+    /* 3. Single-word non-destructive PRAMIN probe across key physical addresses */
+    printf("\n3) Single-word PRAMIN (0x700000) probe across key physical offsets:\n");
+    static const uint64_t addrs[] = {
+        0x0000000000ULL, /* 0 GiB */
+        0x0000100000ULL, /* 1 MiB */
+        0x0010000000ULL, /* 256 MiB */
+        0x0100000000ULL, /* 4 GiB */
+        0x0200000000ULL, /* 8 GiB */
+        0x0280000000ULL, /* 10 GiB */
+        0x0a00000000ULL, /* 40 GiB */
+        0x13ff000000ULL, /* ~80 GiB (top - 16 MiB) */
+    };
+    int pass_cnt = 0;
+    for (size_t i = 0; i < sizeof(addrs) / sizeof(addrs[0]); i++) {
+        uint64_t a = addrs[i];
+        uint32_t w = ctx->bar0_win_upper | (uint32_t)((a >> 16) & 0x00ffffffU);
+        bar0_wr32(ctx, REG_BAR0_WINDOW, w);
+        uint32_t wrd = bar0_rd32(ctx, REG_BAR0_WINDOW);
+        ctx->cur_win_base = a & ~(PRAMIN_WINDOW_SIZE - 1ULL);
+        uint32_t off = REG_PRAMIN_BASE + (uint32_t)(a & (PRAMIN_WINDOW_SIZE - 1ULL));
+
+        uint32_t orig32 = *(const volatile uint32_t *)(ctx->bar0 + off);
+        uint32_t pat32 = 0x5a5a170aU ^ (uint32_t)(i * 0x11111111U);
+        if (pat32 == orig32) pat32 ^= 0xffffffffU;
+        *(volatile uint32_t *)(ctx->bar0 + off) = pat32;
+        (void)bar0_rd32(ctx, REG_BAR0_WINDOW);
+        uint32_t got32 = *(const volatile uint32_t *)(ctx->bar0 + off);
+        *(volatile uint32_t *)(ctx->bar0 + off) = orig32;
+        (void)bar0_rd32(ctx, REG_BAR0_WINDOW);
+
+        uint32_t pe_adr  = bar0_rd32(ctx, REG_PRI_ERR_ADR);
+        uint32_t pe_code = bar0_rd32(ctx, REG_PRI_ERR_CODE);
+        bool ok = (got32 == pat32);
+        if (ok) pass_cnt++;
+        printf("   @ 0x%010" PRIx64 " (win=0x%08x): orig=0x%08x wrote=0x%08x got=0x%08x [%s] (pri_err=%08x/%08x)\n",
+               a, wrd, orig32, pat32, got32, ok ? "PASS" : "FAIL", pe_adr, pe_code);
+    }
+
+    printf("\nSummary: BAR0_WR=%s BAR0_WIN=%s PRAMIN=%d/%zu passed\n",
+           (rb_scr == test_scr) ? "OK" : "FAIL",
+           win_ok ? "OK" : "FAIL",
+           pass_cnt, sizeof(addrs) / sizeof(addrs[0]));
+    return (rb_scr == test_scr && win_ok && pass_cnt > 0) ? 0 : 1;
 }
 
 static void check_alias_hint(uint64_t addr, uint64_t actual, uint64_t seed,
@@ -762,13 +1004,13 @@ static int cmd_refresh(dev_ctx_t *ctx, const char *arg)
     uint32_t plm = bar0_rd32(ctx, REG_FBPA_CONFIG_PLM);
     uint32_t cur = bar0_rd32(ctx, REG_FBPA_CONFIG4_BCAST);
     printf("FBPA_CONFIG_PLM (0x9a0168) = 0x%08x [%s]\n",
-           plm, (reg_readable(plm) && ((plm >> 4) & 1U)) ? "PL0-OPEN" : "LOCKED");
+           plm, plm_is_open(plm) ? "PL0-OPEN" : "LOCKED");
     printf("FBPA_CONFIG4    (0x9a02a0) = 0x%08x (tREFI=0x%x)\n", cur, cur & 0x7fffU);
 
     if (arg == NULL || strcmp(arg, "show") == 0)
         return 0;
 
-    if (!reg_readable(plm) || ((plm >> 4) & 1U) == 0U) {
+    if (!plm_is_open(plm)) {
         fprintf(stderr, "ABORT: FBPA_CONFIG_PLM (0x9a0168) is LOCKED; stage with cmp_test_80gb=1 first\n");
         return 1;
     }
@@ -832,6 +1074,7 @@ static void usage(const char *prog)
             "Usage: %s <command> [options]\n\n"
             "Commands:\n"
             "  audit                         Read-only BAR0 register, CSTATUS, PLM, WPR2 & temp audit\n"
+            "  probe                         Fast BAR0 write, BAR0_WINDOW latch, and single-word PRAMIN check\n"
             "  sparse                        Sparse 1 GiB + interleave alias/fold walk\n"
             "  dense                         Deterministic 64-bit SplitMix64 write-all then read-all test\n"
             "  refresh [show|stock|double|0xHEX]\n"
@@ -933,6 +1176,8 @@ int main(int argc, char **argv)
     int rc = 0;
     if (strcmp(cmd, "audit") == 0) {
         rc = cmd_audit(&ctx, bdf);
+    } else if (strcmp(cmd, "probe") == 0) {
+        rc = cmd_probe(&ctx, bdf);
     } else if (strcmp(cmd, "refresh") == 0) {
         rc = cmd_refresh(&ctx, subarg);
     } else if (strcmp(cmd, "set-decode") == 0) {

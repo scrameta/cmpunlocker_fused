@@ -249,6 +249,14 @@ def test_pramin_tool_compiles_and_passes_mock_tests(tmp_path):
     assert r_sparse.returncode == 0, r_sparse.stdout + r_sparse.stderr
     assert "PASS (NO ALIAS)" in r_sparse.stdout
 
+    r_probe = subprocess.run(
+        [str(exe), "probe", "--mock-file", str(mock)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_probe.returncode == 0, r_probe.stdout + r_probe.stderr
+    assert "MOCK PRAMIN probe" in r_probe.stdout and "OK" in r_probe.stdout
+
     r_dense = subprocess.run(
         [str(exe), "dense", "--mock-file", str(mock), "--start-mib", "0", "--end-mib", "4",
          "--stride", "64", "--multi-seed"],
