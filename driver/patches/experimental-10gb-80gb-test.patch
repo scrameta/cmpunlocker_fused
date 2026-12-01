@@ -1,0 +1,280 @@
+--- a/kernel-open/nvidia/nv-pci.c
++++ b/kernel-open/nvidia/nv-pci.c
+@@ -71,6 +71,8 @@
+ int cmp_p8_min_mhz = 135;
+ int cmp_hbm_idle_ms = 5000;
+ int cmp_p2p = 1;
++int cmp_test_80gb = 0;
++int cmp_test_80gb_decode = 0;
+ char *cmp_bdf = "";
+ 
+ module_param(cmp_auto, int, 0444);
+@@ -112,6 +114,12 @@
+ module_param(cmp_p2p, int, 0444);
+ MODULE_PARM_DESC(cmp_p2p,
+     "CMP 170HX: native PCIe mailbox P2P unlock via P2P PLM + SYS decode trap 30 (1=enabled default, 0=disabled)");
++module_param(cmp_test_80gb, int, 0444);
++MODULE_PARM_DESC(cmp_test_80gb,
++    "CMP 170HX 10GB (0x2082) EXPERIMENTAL volatile 80GB test: 0=off (default), 1=stage 80GB regs+open PLMs and abort before GSP-RM for driverless PRAMIN test, 2=boot coherent 80GB (CFG1=0x02779000 LMR=0x28B)");
++module_param(cmp_test_80gb_decode, int, 0444);
++MODULE_PARM_DESC(cmp_test_80gb_decode,
++    "CMP 170HX 10GB EXPERIMENTAL: with cmp_test_80gb>0, also write L2/LTC decode 0x0017e2a0=0x10000300 via SEC2 HS (0=native default, 1=0x10000300)");
+ module_param(cmp_bdf, charp, 0444);
+ MODULE_PARM_DESC(cmp_bdf,
+     "CMP 170HX: comma-separated PCI BDF filter for advanced unlocks, e.g. 0000:01:00.0 (empty=all CMP 170HX GPUs)");
+@@ -134,6 +142,10 @@
+ int cmp170hx_get_p8_min_mhz(void);
+ unsigned int cmp170hx_get_hbm_idle_ms(void);
+ int cmp170hx_want_p2p(void);
++int cmp170hx_want_test_80gb(unsigned int domain, unsigned int bus,
++                            unsigned int dev, unsigned int fn);
++int cmp170hx_want_test_80gb_decode(unsigned int domain, unsigned int bus,
++                                   unsigned int dev, unsigned int fn);
+ 
+ int cmp170hx_bdf_matches(unsigned int domain, unsigned int bus,
+                          unsigned int dev, unsigned int fn)
+@@ -273,6 +285,24 @@
+     return (cmp_p2p != 0) ? 1 : 0;
+ }
+ 
++int cmp170hx_want_test_80gb(unsigned int domain, unsigned int bus,
++                            unsigned int dev, unsigned int fn)
++{
++    if (!cmp170hx_bdf_matches(domain, bus, dev, fn))
++        return 0;
++    if (cmp_test_80gb == 1 || cmp_test_80gb == 2)
++        return cmp_test_80gb;
++    return 0;
++}
++
++int cmp170hx_want_test_80gb_decode(unsigned int domain, unsigned int bus,
++                                   unsigned int dev, unsigned int fn)
++{
++    if (cmp170hx_want_test_80gb(domain, bus, dev, fn) <= 0)
++        return 0;
++    return (cmp_test_80gb_decode != 0) ? 1 : 0;
++}
++
+ #include "nv-cmp-hbm.h"
+ 
+ #define CMP_FUSE_MAP_SIZE              0x00830000U
+@@ -1317,6 +1347,10 @@
+     slot   = (unsigned int)PCI_SLOT(pci_dev->devfn);
+     fn     = (unsigned int)PCI_FUNC(pci_dev->devfn);
+ 
++    if ((pci_dev->device == 0x2082) &&
++        (cmp170hx_want_test_80gb(domain, bus, slot, fn) == 2))
++        return 128U;
++
+     if ((pci_dev->device == 0x20C2) &&
+         cmp170hx_want_unlock_vram(domain, bus, slot, fn) &&
+         (pci_resource_len(pci_dev, 0) >= 0x00830000ULL))
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -137,6 +137,10 @@
+ extern int cmp170hx_want_hbm_governor(unsigned int domain, unsigned int bus,
+                                       unsigned int dev, unsigned int fn);
+ extern int cmp170hx_get_p8_min_mhz(void);
++extern int cmp170hx_want_test_80gb(unsigned int domain, unsigned int bus,
++                                   unsigned int dev, unsigned int fn);
++extern int cmp170hx_want_test_80gb_decode(unsigned int domain, unsigned int bus,
++                                          unsigned int dev, unsigned int fn);
+ 
+ #include "nv_cmp_p8_vbios.h"
+ 
+@@ -297,16 +301,26 @@
+     else
+     {
+         NvU32 chosenFbps = 10U;
+-        cfg1Value     = 0x02669000U;
+-        lmrValue      = 0x0000028AU;
+-        targetFbBytes = 0x0000000A00000000ULL;
++        int test80Mode = cmp170hx_want_test_80gb(
++            gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu), 0U);
+         if (fusesReadable && fullFbps > 0U)
+         {
+             if (fullFbps < 10U)
+                 chosenFbps = fullFbps;
+             else if (allowExtended && slicesAligned && numActiveOk && fullFbps > 10U)
+                 chosenFbps = fullFbps;
+-
++        }
++        if (test80Mode > 0)
++        {
++            cfg1Value     = 0x02779000U;
++            lmrValue      = ((chosenFbps * 4U) << 4) | 0x0000000BU;
++            targetFbBytes = (NvU64)chosenFbps * 0x0000000200000000ULL;
++        }
++        else
++        {
++            cfg1Value     = 0x02669000U;
++            lmrValue      = 0x0000028AU;
++            targetFbBytes = 0x0000000A00000000ULL;
+             if (chosenFbps != 10U)
+             {
+                 lmrValue      = ((chosenFbps * 4U) << 4) | 0x0000000AU;
+@@ -6205,6 +6219,164 @@
+             }
+         }
+ 
++        {
++            int test80Mode = (devId == SEC2_POSTBL_TIMING_CMP_170HX_10GB_PCI_DEVICE_ID)
++                ? cmp170hx_want_test_80gb(gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu), 0U)
++                : 0;
++            if (test80Mode > 0)
++            {
++                /*
++                 * EXPERIMENTAL volatile 80 GiB geometry staging on 10 GB (0x2082) cards:
++                 *   mode 1: open FB-geo + FBPA_CONFIG PLMs, write CFG1=0x02779000 (HS broadcast +
++                 *           all live per-FBPA instances) and coherent LMR=0x0000028B, tear down
++                 *           WPR2, verify CSTATUS_RAMAMOUNT==0x1000, and intentionally abort BEFORE
++                 *           ECC/GSP-RM so a driverless PRAMIN test can probe raw 80 GiB VRAM.
++                 *   mode 2: same coherent 80 GiB staging, then continue into normal GSP-RM boot.
++                 * Zero OTP / zero fuse writes; FLR or cold power cycle reverts completely.
++                 */
++                static const struct { NvU32 addr; NvU32 value; const char *name; } fbGeoPlms[] = {
++                    { 0x00100b10U, 0xffffffffU, "FBHUB_GEO_PLM" },
++                    { 0x009a014cU, 0xffffffffU, "FBPA_GEO_PLM_1" },
++                    { 0x009a0008U, 0xffffffffU, "FBPA_GEO_PLM_2" },
++                    { 0x009a000cU, 0xffffffffU, "FBPA_GEO_PLM_3" },
++                    { 0x009a0168U, 0xffffffffU, "FBPA_CONFIG_PLM" },
++                };
++                NvU32 cfg1Target = 0, lmrTarget = 0, activeFbps80 = 0;
++                NvU64 fbBytes80 = 0;
++                NvU32 gi, ga, n;
++                NvU32 liveFbpas = 0, cstatus4g = 0, cstatusOther = 0;
++                int wantDecode = cmp170hx_want_test_80gb_decode(
++                    gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu), 0U);
++                NvU32 ltcBefore, ltcAfter;
++
++                _kgspCmp170hxComputeGeometry(pGpu, &cfg1Target, &lmrTarget,
++                                             &fbBytes80, &activeFbps80);
++
++                for (gi = 0; gi < NV_ARRAY_ELEMENTS(fbGeoPlms); gi++)
++                {
++                    NvBool opened = NV_FALSE;
++                    for (ga = 0; ga < 2U && !opened; ga++)
++                    {
++                        NvU32 rd;
++                        GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
++                        GPU_REG_WR32(pGpu, 0x001fa828U, wpr2Hi);
++                        if (kgspSec2PostblTimingRefillPayload(pGpu, pKernelGsp,
++                                fbGeoPlms[gi].addr, fbGeoPlms[gi].value) != NV_OK)
++                            continue;
++                        (void)kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp,
++                            memdescGetPhysAddr(SEC2_POSTBL_TIMING_WPR_META_DESC(pKernelGsp), AT_GPU, 0));
++                        rd = GPU_REG_RD32(pGpu, fbGeoPlms[gi].addr);
++                        NV_PRINTF(LEVEL_ERROR,
++                                  "SEC2_DEBUG: 80GB-TEST PLM[%u] %s(0x%x) attempt=%u reg=0x%08x\n",
++                                  gi, fbGeoPlms[gi].name, fbGeoPlms[gi].addr, ga, rd);
++                        if ((rd & 0x10U) != 0U && _kgspCmp170hxRegReadable(rd))
++                            opened = NV_TRUE;
++                    }
++                }
++
++                /* Fire HS SEC2 broadcast write to CFG1 so hardware propagates CSTATUS. */
++                for (ga = 0; ga < 2U; ga++)
++                {
++                    GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
++                    GPU_REG_WR32(pGpu, 0x001fa828U, wpr2Hi);
++                    if (kgspSec2PostblTimingRefillPayload(pGpu, pKernelGsp,
++                            0x009a0204U, cfg1Target) == NV_OK)
++                    {
++                        (void)kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp,
++                            memdescGetPhysAddr(SEC2_POSTBL_TIMING_WPR_META_DESC(pKernelGsp), AT_GPU, 0));
++                    }
++                    if (GPU_REG_RD32(pGpu, 0x009a0204U) == cfg1Target)
++                        break;
++                }
++
++                /* Write broadcast + all live per-FBPA CFG1 instances and coherent LMR. */
++                GPU_REG_WR32(pGpu, 0x009a0204U, cfg1Target);
++                for (n = 0; n < 24U; n++)
++                {
++                    NvU32 cst = GPU_REG_RD32(pGpu, 0x0090020cU + n * 0x4000U);
++                    if (_kgspCmp170hxRegReadable(cst))
++                        GPU_REG_WR32(pGpu, 0x00900204U + n * 0x4000U, cfg1Target);
++                }
++                GPU_REG_WR32(pGpu, 0x00100ce0U, lmrTarget);
++                if (GPU_REG_RD32(pGpu, 0x00100ce0U) != lmrTarget)
++                {
++                    GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
++                    GPU_REG_WR32(pGpu, 0x001fa828U, wpr2Hi);
++                    if (kgspSec2PostblTimingRefillPayload(pGpu, pKernelGsp,
++                            0x00100ce0U, lmrTarget) == NV_OK)
++                    {
++                        (void)kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp,
++                            memdescGetPhysAddr(SEC2_POSTBL_TIMING_WPR_META_DESC(pKernelGsp), AT_GPU, 0));
++                    }
++                }
++
++                ltcBefore = GPU_REG_RD32(pGpu, 0x0017e2a0U);
++                if (wantDecode)
++                {
++                    for (ga = 0; ga < 2U; ga++)
++                    {
++                        GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
++                        GPU_REG_WR32(pGpu, 0x001fa828U, wpr2Hi);
++                        if (kgspSec2PostblTimingRefillPayload(pGpu, pKernelGsp,
++                                0x0017e2a0U, 0x10000300U) == NV_OK)
++                        {
++                            (void)kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp,
++                                memdescGetPhysAddr(SEC2_POSTBL_TIMING_WPR_META_DESC(pKernelGsp), AT_GPU, 0));
++                        }
++                        if (GPU_REG_RD32(pGpu, 0x0017e2a0U) == 0x10000300U)
++                            break;
++                    }
++                }
++                ltcAfter = GPU_REG_RD32(pGpu, 0x0017e2a0U);
++
++                /* Tear down WPR1/WPR2/LOCK ranges so PRAMIN has unobstructed VRAM access. */
++                GPU_REG_WR32(pGpu, 0x001fa81cU, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa820U, 0x00000000U);
++                GPU_REG_WR32(pGpu, 0x001fa824U, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa828U, 0x00000000U);
++                GPU_REG_WR32(pGpu, 0x001fa804U, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa808U, 0x00000000U);
++                GPU_REG_WR32(pGpu, 0x001fa82cU, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa830U, 0x00000000U);
++                GPU_REG_WR32(pGpu, 0x001fa80cU, GPU_REG_RD32(pGpu, 0x001fa80cU) & ~0x10U);
++
++                for (n = 0; n < 24U; n++)
++                {
++                    NvU32 cst = GPU_REG_RD32(pGpu, 0x0090020cU + n * 0x4000U);
++                    if (_kgspCmp170hxRegReadable(cst))
++                    {
++                        liveFbpas++;
++                        if ((cst & 0x0000ffffU) == 0x1000U)
++                            cstatus4g++;
++                        else
++                            cstatusOther++;
++                    }
++                }
++
++                NV_PRINTF(LEVEL_ERROR,
++                          "SEC2_DEBUG: 80GB-TEST mode=%d CFG1=0x%08x LMR=0x%08x CSTATUS_4G=%u/%u(other=%u) "
++                          "LTC_DECODE=0x%08x->0x%08x CONFIG4=0x%08x TRAIN=0x%08x WPR2=0x%08x/0x%08x targetFb=%lluGiB\n",
++                          test80Mode,
++                          GPU_REG_RD32(pGpu, 0x009a0204U),
++                          GPU_REG_RD32(pGpu, 0x00100ce0U),
++                          cstatus4g, liveFbpas, cstatusOther,
++                          ltcBefore, ltcAfter,
++                          GPU_REG_RD32(pGpu, 0x009a02a0U),
++                          GPU_REG_RD32(pGpu, 0x009a0974U),
++                          GPU_REG_RD32(pGpu, 0x001fa824U),
++                          GPU_REG_RD32(pGpu, 0x001fa828U),
++                          (unsigned long long)(fbBytes80 >> 30));
++
++                if (test80Mode == 1)
++                {
++                    NV_PRINTF(LEVEL_ERROR,
++                              "SEC2_DEBUG: 80GB-TEST STAGE-ONLY COMPLETE -- aborting before GSP-RM boot "
++                              "(no ECC, no GSP, PLMs open, WPR2 down). Unbind/unload nvidia (NO FLR) and run tools/pramin-test.sh\n");
++                    return NV_ERR_NOT_SUPPORTED;
++                }
++
++                /* Mode 2: restore saved WPR2 before continuing into normal GSP-RM boot. */
++                GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
++                GPU_REG_WR32(pGpu, 0x001fa828U, wpr2Hi);
++            }
++        }
++
+         {
+             static const struct { NvU32 addr; NvU32 val; NvU32 isOr; } eccRcp[] = {
+                 { 0x001fa7ccU, 0xffffffffU, 0U },

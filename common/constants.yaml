@@ -205,3 +205,20 @@ unlocks:
       p2p_trap_data2:  { addr: "0x001225f8", value: "0x00000000" }
       p2p_trap_cfg:    { addr: "0x001226f8", value: "0x0003c060" }
       p2p_trap_action: { addr: "0x00122678", value: "0x00000011" }
+
+  experimental_10gb_80gb_test:
+    patch: experimental-10gb-80gb-test.patch
+    registers:
+      fbhub_geo_plm:    { addr: "0x00100b10", value: "0xffffffff" }
+      fbpa_geo_plm_1:   { addr: "0x009a014c", value: "0xffffffff" }
+      fbpa_geo_plm_2:   { addr: "0x009a0008", value: "0xffffffff" }
+      fbpa_geo_plm_3:   { addr: "0x009a000c", value: "0xffffffff" }
+      fbpa_config_plm:  { addr: "0x009a0168", value: "0xffffffff" }
+      fbpa_cfg1_bcast:  { addr: "0x009a0204", value: "0x02779000" }
+      fbpa_cfg1_uni0:   { addr: "0x00900204" }
+      fbpa_cstatus_0:   { addr: "0x0090020c" }
+      mmu_lmr:          { addr: "0x00100ce0" }
+      ltc_decode:       { addr: "0x0017e2a0", value: "0x10000300" }
+      fbpa_config4:     { addr: "0x009a02a0" }
+      fbpa_train_stat:  { addr: "0x009a0974" }
+
