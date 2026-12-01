@@ -135,6 +135,9 @@ cmd_stage() {
 
     info "Staging volatile 80 GiB geometry on ${bdf} (cmp_test_80gb=1 cmp_test_80gb_decode=${decode})..."
     modprobe nvidia \
+        cmp_auto=0 \
+        cmp_unlock_sm=0 \
+        cmp_unlock_vram=0 \
         cmp_test_80gb=1 \
         cmp_test_80gb_decode="${decode}" \
         cmp_bdf="${bdf}" \
