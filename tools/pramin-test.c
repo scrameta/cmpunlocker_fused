@@ -32,8 +32,10 @@
 /* BAR0 registers (GA100 / CMP 170HX) */
 #define BAR0_MAP_SIZE            (16UL << 20)
 #define REG_PMC_BOOT_0           0x00000000U
+#define REG_PMC_INTR_0           0x00000100U
 #define REG_PMC_ENABLE           0x00000200U
 #define REG_PMC_DEVICE_ENABLE_0  0x00000600U
+#define REG_PBUS_INTR_0          0x00001100U
 #define REG_PBUS_SW_SCRATCH_0    0x00001400U
 #define REG_BAR0_WINDOW          0x00001700U
 #define REG_THERM_TSENSOR        0x00020460U
@@ -102,6 +104,7 @@ typedef struct {
     size_t map_len;
     bool is_mock;
     bool writable;
+    const char *bdf;
     uint32_t saved_bar0_win;
     uint32_t bar0_win_upper;
     bool has_saved_win;
@@ -179,6 +182,9 @@ static void pramin_set_window(dev_ctx_t *ctx, uint64_t phys_addr)
         return;
     }
     if (win_base != ctx->cur_win_base) {
+        /* Flush posted writes in the previous PRAMIN window before moving BAR0_WINDOW. */
+        if (ctx->cur_win_base != UINT64_MAX && ctx->writable)
+            (void)bar0_rd32(ctx, REG_PRAMIN_BASE);
         /* Preserve upper bits [31:26], set TARGET[25:24]=0 (VID_MEM), BASE[23:0]=(phys_addr >> 16) */
         uint32_t win_reg = ctx->bar0_win_upper | (uint32_t)((win_base >> 16) & 0x00ffffffU);
         bar0_wr32(ctx, REG_BAR0_WINDOW, win_reg);
@@ -335,6 +341,7 @@ static int open_device(dev_ctx_t *ctx, const char *bdf, const char *mock_file,
     ctx->fd = -1;
     ctx->cur_win_base = UINT64_MAX;
     ctx->writable = writable;
+    ctx->bdf = bdf;
 
     if (mock_file != NULL) {
         ctx->is_mock = true;
@@ -738,6 +745,92 @@ static void check_alias_hint(uint64_t addr, uint64_t actual, uint64_t seed,
     }
 }
 
+static void diagnose_first_failure(dev_ctx_t *ctx, uint64_t addr, uint64_t exp)
+{
+    if (ctx->is_mock)
+        return;
+
+    uint32_t boot0 = bar0_rd32(ctx, REG_PMC_BOOT_0);
+    uint32_t pmc_intr = bar0_rd32(ctx, REG_PMC_INTR_0);
+    uint32_t pbus_intr = bar0_rd32(ctx, REG_PBUS_INTR_0);
+    uint32_t win_now = bar0_rd32(ctx, REG_BAR0_WINDOW);
+    uint32_t pe_adr = bar0_rd32(ctx, REG_PRI_ERR_ADR);
+    uint32_t pe_code = bar0_rd32(ctx, REG_PRI_ERR_CODE);
+    uint32_t pe_info = bar0_rd32(ctx, REG_PRI_ERR_INFO);
+    uint32_t fbhub = bar0_rd32(ctx, REG_FBHUB_ACCESS);
+    uint32_t lmr = bar0_rd32(ctx, REG_MMU_LMR);
+    uint32_t cfg1 = bar0_rd32(ctx, REG_FBPA_CFG1_BCAST);
+    double tc = 0.0;
+    bool has_t = read_temp_c(ctx, &tc);
+
+    printf("\n  [FIRST-MISMATCH DIAG @ 0x%010" PRIx64 "]\n", addr);
+    if (ctx->bdf) {
+        int en = -1;
+        uint16_t cmd = 0, sta = 0, pmcsr = 0xffffU;
+        uint32_t b0 = 0;
+        read_pci_diag(ctx->bdf, &en, &cmd, &sta, &pmcsr, &b0);
+        printf("    PCI      : enable=%d CMD=0x%04x STA=0x%04x PMCSR=0x%04x(D%u) BAR0=0x%08x\n",
+               en, cmd, sta, pmcsr, (unsigned)(pmcsr & 0x3U), b0);
+    }
+    printf("    GPU regs : BOOT_0=0x%08x BAR0_WIN=0x%08x PMC_INTR=0x%08x PBUS_INTR=0x%08x\n",
+           boot0, win_now, pmc_intr, pbus_intr);
+    printf("    PRI_ERR  : adr=0x%08x code=0x%08x info=0x%08x | FBHUB=0x%08x LMR=0x%08x CFG1=0x%08x",
+           pe_adr, pe_code, pe_info, fbhub, lmr, cfg1);
+    if (has_t)
+        printf(" temp=%.2f C", tc);
+    printf("\n");
+
+    uint64_t win_base = addr & ~(PRAMIN_WINDOW_SIZE - 1ULL);
+    uint32_t off = REG_PRAMIN_BASE + (uint32_t)(addr & (PRAMIN_WINDOW_SIZE - 1ULL));
+
+    /* A) Immediate direct re-read at same PRAMIN offset */
+    uint32_t a_lo = *(const volatile uint32_t *)(ctx->bar0 + off);
+    uint32_t a_hi = *(const volatile uint32_t *)(ctx->bar0 + off + 4);
+    printf("    Retry A (immediate re-read @ addr)       : 0x%016" PRIx64 "\n",
+           ((uint64_t)a_hi << 32) | a_lo);
+
+    /* B) Force re-write of BAR0_WINDOW to win_base, then re-read */
+    uint32_t want_win = ctx->bar0_win_upper | (uint32_t)((win_base >> 16) & 0x00ffffffU);
+    bar0_wr32(ctx, REG_BAR0_WINDOW, want_win);
+    uint32_t b_win = bar0_rd32(ctx, REG_BAR0_WINDOW);
+    uint32_t b_lo = *(const volatile uint32_t *)(ctx->bar0 + off);
+    uint32_t b_hi = *(const volatile uint32_t *)(ctx->bar0 + off + 4);
+    printf("    Retry B (rewrite WIN=0x%08x, re-read) : 0x%016" PRIx64 "\n",
+           b_win, ((uint64_t)b_hi << 32) | b_lo);
+
+    /* C) Write fresh 64-bit pattern @ addr, fence, re-read, then restore exp */
+    uint64_t pat = 0x5a5a170aa5a5beefULL;
+    *(volatile uint32_t *)(ctx->bar0 + off)     = (uint32_t)(pat & 0xffffffffU);
+    *(volatile uint32_t *)(ctx->bar0 + off + 4) = (uint32_t)(pat >> 32);
+    (void)bar0_rd32(ctx, REG_BAR0_WINDOW);
+    uint32_t c_lo = *(const volatile uint32_t *)(ctx->bar0 + off);
+    uint32_t c_hi = *(const volatile uint32_t *)(ctx->bar0 + off + 4);
+    *(volatile uint32_t *)(ctx->bar0 + off)     = (uint32_t)(exp & 0xffffffffU);
+    *(volatile uint32_t *)(ctx->bar0 + off + 4) = (uint32_t)(exp >> 32);
+    (void)bar0_rd32(ctx, REG_BAR0_WINDOW);
+    printf("    Retry C (write 0x%016" PRIx64 ", read)  : 0x%016" PRIx64 "\n",
+           pat, ((uint64_t)c_hi << 32) | c_lo);
+
+    /* D) Switch window to 0x0 and read @ 0x0 */
+    bar0_wr32(ctx, REG_BAR0_WINDOW, ctx->bar0_win_upper);
+    (void)bar0_rd32(ctx, REG_BAR0_WINDOW);
+    uint32_t d_lo = *(const volatile uint32_t *)(ctx->bar0 + REG_PRAMIN_BASE);
+    uint32_t d_hi = *(const volatile uint32_t *)(ctx->bar0 + REG_PRAMIN_BASE + 4);
+    printf("    Retry D (read @ 0x0000000000)            : 0x%016" PRIx64 "\n",
+           ((uint64_t)d_hi << 32) | d_lo);
+
+    /* E) Sleep 200ms, switch back to win_base, re-read @ addr */
+    usleep(200000);
+    bar0_wr32(ctx, REG_BAR0_WINDOW, want_win);
+    (void)bar0_rd32(ctx, REG_BAR0_WINDOW);
+    ctx->cur_win_base = win_base;
+    uint32_t e_lo = *(const volatile uint32_t *)(ctx->bar0 + off);
+    uint32_t e_hi = *(const volatile uint32_t *)(ctx->bar0 + off + 4);
+    printf("    Retry E (after 200ms sleep, re-read)     : 0x%016" PRIx64 "\n",
+           ((uint64_t)e_hi << 32) | e_lo);
+    fflush(stdout);
+}
+
 static int cmd_sparse(dev_ctx_t *ctx, uint64_t size_gib, uint64_t chunk_kib,
                       uint64_t seed, uint64_t delay_sec)
 {
@@ -833,6 +926,8 @@ static int cmd_sparse(dev_ctx_t *ctx, uint64_t size_gib, uint64_t chunk_kib,
                            "exp=0x%016" PRIx64 " got=0x%016" PRIx64 " xor=0x%016" PRIx64 " (%d bits)",
                            addr, r, exp, got, diff, __builtin_popcountll(diff));
                     check_alias_hint(addr, got, seed, false, total_bytes);
+                    if (printed == 0)
+                        diagnose_first_failure(ctx, addr, exp);
                     printed++;
                 }
             }
@@ -953,6 +1048,8 @@ static int run_dense_pass(dev_ctx_t *ctx, uint64_t start_bytes, uint64_t end_byt
                        "exp=0x%016" PRIx64 " got=0x%016" PRIx64 " xor=0x%016" PRIx64 " (%d bits)",
                        addr, gb, exp, got, diff, bits);
                 check_alias_hint(addr, got, seed, invert, end_bytes);
+                if (printed == 0)
+                    diagnose_first_failure(ctx, addr, exp);
                 printed++;
             }
         }
