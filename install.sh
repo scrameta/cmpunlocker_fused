@@ -309,22 +309,10 @@ chmod +x "${SCRIPT_DIR}/driver/build.sh"
 CMPUNLOCKER_DRIVER_VERSION="${detected}" \
 CMPUNLOCKER_CARD_PROFILE="${CARD_PROFILE}" \
 CMPUNLOCKER_GPU_INVENTORY="${CMPUNLOCKER_GPU_INVENTORY}" \
+CMPUNLOCKER_SKIP_INITRAMFS=1 \
+CMPUNLOCKER_SKIP_RELOAD=1 \
     "${SCRIPT_DIR}/driver/build.sh"
 ok "Patched modules installed (profile ${CARD_PROFILE})"
-
-step "Setting up VM passthrough"
-PASSTHROUGH_STATUS="skipped"
-if (( CONFIGURE_PASSTHROUGH == 1 )); then
-    chmod +x "${SCRIPT_DIR}/tools/passthrough-setup.sh"
-    if CMPUNLOCKER_KVER="$(uname -r)" "${SCRIPT_DIR}/tools/passthrough-setup.sh"; then
-        PASSTHROUGH_STATUS="armed"
-    else
-        PASSTHROUGH_STATUS="failed"
-        warn "passthrough setup failed; the unlock still works on this host"
-    fi
-else
-    warn "--no-passthrough given; cards are not prepared for VM passthrough"
-fi
 
 info "Configuring PCIe and CMP 170HX module options"
 RM_PCIE_SPEED="0x1"
@@ -376,6 +364,27 @@ cat > /etc/modprobe.d/cmp-pcie-gen2.conf <<EOF
 options nvidia NVreg_RegistryDwords="${RM_REG_DWORDS}"${CMP_MOD_OPTS}
 EOF
 ok "Wrote /etc/modprobe.d/cmp-pcie-gen2.conf"
+
+reload_nvidia_modules "/lib/modules/$(uname -r)/updates/cmpunlocker"
+
+step "Setting up VM passthrough"
+PASSTHROUGH_STATUS="skipped"
+if (( CONFIGURE_PASSTHROUGH == 1 )); then
+    chmod +x "${SCRIPT_DIR}/tools/passthrough-setup.sh"
+    if CMPUNLOCKER_KVER="$(uname -r)" "${SCRIPT_DIR}/tools/passthrough-setup.sh"; then
+        PASSTHROUGH_STATUS="armed"
+    else
+        PASSTHROUGH_STATUS="failed"
+        warn "passthrough setup failed; the unlock still works on this host"
+    fi
+else
+    warn "--no-passthrough given; cards are not prepared for VM passthrough"
+fi
+
+# Rebuild initramfs after all kernel modules and /etc/modprobe.d/*.conf files
+# (cmp-pcie-gen2.conf, cmpunlocker-vfio.conf) are in place so early-loaded
+# nvidia modules pick up the configured cmp_* options on the very next boot.
+rebuild_initramfs "$(uname -r)" || true
 
 if (( CONFIGURE_SWIFF_SERVICE < 0 )); then
     if (( OPT_CMP_AUTO == 1 || OPT_UNLOCK_SM >= 1 )); then

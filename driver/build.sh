@@ -245,7 +245,9 @@ rebuild_initramfs() {
     return 1
 }
 
-rebuild_initramfs || true
+if [[ "${CMPUNLOCKER_SKIP_INITRAMFS:-0}" != "1" ]]; then
+    rebuild_initramfs || true
+fi
 resolved="$(modprobe -n -v nvidia 2>/dev/null | awk '/insmod/ {print $2; exit}' || true)"
 if [[ -n "${resolved}" ]]; then
     info "modprobe will load: ${resolved}"
@@ -253,41 +255,43 @@ if [[ -n "${resolved}" ]]; then
         warn "Resolved nvidia.ko is not under updates/cmpunlocker/"
     fi
 fi
-info "Attempting to unload NVIDIA modules..."
-systemctl stop nvidia-persistenced 2>/dev/null || true
-systemctl stop nvidia-fabricmanager 2>/dev/null || true
-reload_ok=0
-if grep -q '^nvidia' /proc/modules; then
-    for mod in nvidia_drm nvidia_uvm nvidia_modeset nvidia; do
-        modprobe -r "${mod}" 2>/dev/null || true
-    done
-    sleep 1
-fi
+if [[ "${CMPUNLOCKER_SKIP_RELOAD:-0}" != "1" ]]; then
+    info "Attempting to unload NVIDIA modules..."
+    systemctl stop nvidia-persistenced 2>/dev/null || true
+    systemctl stop nvidia-fabricmanager 2>/dev/null || true
+    reload_ok=0
+    if grep -q '^nvidia' /proc/modules; then
+        for mod in nvidia_drm nvidia_uvm nvidia_modeset nvidia; do
+            modprobe -r "${mod}" 2>/dev/null || true
+        done
+        sleep 1
+    fi
 
-if ! grep -q '^nvidia ' /proc/modules; then
-    if modprobe nvidia && modprobe nvidia-modeset; then
-        modprobe nvidia-uvm 2>/dev/null || true
-        modprobe nvidia-drm 2>/dev/null || true
-        reload_ok=1
-        ok "Patched NVIDIA modules loaded"
-        running_src="$(cat /sys/module/nvidia/srcversion 2>/dev/null || true)"
-        patched_src="$(modinfo -F srcversion "${INSTALL_MOD_DIR}/nvidia.ko" 2>/dev/null || true)"
-        if [[ -n "${running_src}" && -n "${patched_src}" && "${running_src}" != "${patched_src}" ]]; then
-            warn "Loaded nvidia srcversion (${running_src}) != patched (${patched_src})"
-            reload_ok=0
+    if ! grep -q '^nvidia ' /proc/modules; then
+        if modprobe nvidia && modprobe nvidia-modeset; then
+            modprobe nvidia-uvm 2>/dev/null || true
+            modprobe nvidia-drm 2>/dev/null || true
+            reload_ok=1
+            ok "Patched NVIDIA modules loaded"
+            running_src="$(cat /sys/module/nvidia/srcversion 2>/dev/null || true)"
+            patched_src="$(modinfo -F srcversion "${INSTALL_MOD_DIR}/nvidia.ko" 2>/dev/null || true)"
+            if [[ -n "${running_src}" && -n "${patched_src}" && "${running_src}" != "${patched_src}" ]]; then
+                warn "Loaded nvidia srcversion (${running_src}) != patched (${patched_src})"
+                reload_ok=0
+            fi
+        else
+            warn "modprobe failed"
         fi
     else
-        warn "modprobe failed"
+        warn "Could not unload nvidia modules"
     fi
-else
-    warn "Could not unload nvidia modules"
+    echo ""
+    if [[ "${reload_ok}" -eq 1 ]]; then
+        ok "Build and install finished. Verify with: nvidia-smi"
+        info "If memory shows stock size, do cold reboot."
+    else
+        warn "Modules installed but running driver is still stock."
+        info "Perform cold reboot: shutdown -h now"
+    fi
+    echo ""
 fi
-echo ""
-if [[ "${reload_ok}" -eq 1 ]]; then
-    ok "Build and install finished. Verify with: nvidia-smi"
-    info "If memory shows stock size, do cold reboot."
-else
-    warn "Modules installed but running driver is still stock."
-    info "Perform cold reboot: shutdown -h now"
-fi
-echo ""
