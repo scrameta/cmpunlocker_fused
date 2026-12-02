@@ -140,6 +140,10 @@ Then perform a reboot.
     <td>Working (<code>cmp_p2p=1</code> default) ✓</td>
   </tr>
   <tr>
+    <td>Linux <code>hwmon</code> temperature sensors (<code>temp1=max</code>, <code>temp2=core</code>, <code>temp3=hbm</code>; PCI-BDF ordered)</td>
+    <td>Working (<code>cmp_hwmon=1</code> default) ✓</td>
+  </tr>
+  <tr>
     <td>Zagitta P8 low-power mode (P8 VBIOS idle core clocks + HBM idle clock governor, ~40W &rarr; ~23W idle)</td>
     <td>Opt-in (<code>cmp_p8_low_power=1</code> / <code>cmp_auto=1</code>) ✓</td>
   </tr>
@@ -152,7 +156,7 @@ Then perform a reboot.
 Every GPU (`10de:20c2` / `10de:2082`) is evaluated independently at runtime based on:
 1. **Live fuse state** (`DISABLE_SW_OVERRIDE_STATUS`, PCIe speed fuses, active coherent FBPs),
 2. **Hardware defect floorplan** (`OPT_*_DEFECTIVE` — factory-defective silicon is never unmasked), and
-3. **Kernel module options** (conservative defaults: plain 64GB/40GB, 74 SMs, PCIe Gen2, native PCIe P2P).
+3. **Kernel module options** (conservative defaults: plain 64GB/40GB, 74 SMs, PCIe Gen2, native PCIe P2P, Linux `hwmon` sensors).
 
 > **Zero OTP / No Fuse Burning:** Neither the patched driver nor any helper script in this repository writes `FUSECTRL CMD_WRITE` or `DEBUGCTRL`. All SW-IFF writes target the volatile SRAM overlay via `IFF_SW_FUSING (0x820088)` and disappear on power cycle.
 
@@ -176,6 +180,7 @@ Every GPU (`10de:20c2` / `10de:2082`) is evaluated independently at runtime base
 | `cmp_pcie_retrain=0\|1` | `1` | `1` = automatic staged single-shot link retrain (`Gen1 -> 2 -> 3 [-> 4]`) during init. `0` = apply PHY init only (manual retrain). |
 | `cmp_bar1_gb=0\|64\|128` | `0` | `0` = auto (`64 GiB` for &le;64 GiB VRAM, `128 GiB` for &gt;64 GiB VRAM). |
 | `cmp_p2p=0\|1` | `1` | `1` = enable native PCIe mailbox P2P unlock (`0x0013affc` PLM + SYS decode trap 30 overriding `0x00821030`). `0` = disable. |
+| `cmp_hwmon=0\|1` | `1` | `1` = register a Linux `hwmon` sensor per NVIDIA GPU (`temp1_input`=`max`, `temp2_input`=`core`, `temp3_input`=`hbm`) in deterministic ascending PCI BDF order under `/sys/bus/pci/devices/<bdf>/hwmon/hwmon*/`. Lazily enables sysmem RUSD thermal polling on read and auto-disables after 30 s idle to stay P8/RTD3-friendly. `0` = disable (`--no-hwmon`). |
 | `cmp_magicd_a100=0\|1` | `0` | `1` = also clear extra A100 parity bits (`0x14480000`) in `PCIE_MAGIC_BITS_D` during volatile Gen4 override. |
 | `cmp_p8_low_power=-1\|0\|1` | `-1` | `-1` = follow `cmp_auto` (off by default, **on with `--auto`**). `0` = disable both P8 VBIOS override and HBM governor. `1` = enable [Zagitta](https://github.com/Zagitta/gpu-unlock) P8 low-power mode (`~40W -> ~23W` idle across 8/10/12-FBP cards). |
 | `cmp_p8_vbios=-1\|0\|1` | `-1` | `-1` = follow `cmp_p8_low_power`. `0` = disable P8 VBIOS override. `1` = enable boot-generated P8 VBIOS override (`romOverride00`/`01`, factory P0 preserved, never flashed to ROM). |
