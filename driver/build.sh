@@ -63,6 +63,7 @@ PATCH_ORDER=(
     ecc-reporting.patch
     p8-low-power.patch
     p2p-unlock.patch
+    hwmon-temp.patch
 )
 PATCH_FILES=()
 for name in "${PATCH_ORDER[@]}"; do

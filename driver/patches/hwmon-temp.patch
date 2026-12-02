@@ -1,0 +1,1058 @@
+diff --git a/kernel-open/common/inc/nv.h b/kernel-open/common/inc/nv.h
+--- a/kernel-open/common/inc/nv.h
++++ b/kernel-open/common/inc/nv.h
+@@ -785,6 +785,14 @@
+     const char *db_support;
+ } nv_power_info_t;
+ 
++typedef struct
++{
++    NvS32  core_mc;
++    NvS32  hbm_mc;
++    NvBool has_core;
++    NvBool has_hbm;
++} nv_temp_info_t;
++
+ typedef enum
+ {
+     NV_MEMORY_TYPE_SYSTEM,      /* Memory mapped for ROM, SBIOS and physical RAM. */
+@@ -1299,6 +1307,8 @@
+ void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_dynamic_power_mode_t);
+ NV_STATUS  NV_API_CALL rm_transition_dynamic_power(nvidia_stack_t *, nv_state_t *, NvBool, NvBool *);
+ void       NV_API_CALL rm_get_power_info(nvidia_stack_t *, nv_state_t *, nv_power_info_t *);
++void       NV_API_CALL rm_get_gpu_temp_info(nvidia_stack_t *, nv_state_t *, nv_temp_info_t *);
++void       NV_API_CALL rm_disable_gpu_hwmon_poll(nvidia_stack_t *, nv_state_t *);
+ 
+ void       NV_API_CALL rm_acpi_notify(nvidia_stack_t *, nv_state_t *, NvU32);
+ void       NV_API_CALL rm_acpi_nvpcf_notify(nvidia_stack_t *);
+diff --git a/kernel-open/nvidia/nv-cmp-hwmon.h b/kernel-open/nvidia/nv-cmp-hwmon.h
+--- /dev/null
++++ b/kernel-open/nvidia/nv-cmp-hwmon.h
+@@ -0,0 +1,484 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Linux hwmon temperature sensor driver for NVIDIA / CMP 170HX GPUs.
++ *
++ * Exposes three labeled temperature channels per GPU under
++ * /sys/class/hwmon/hwmonN/ (parented to the PCI device so lm-sensors,
++ * fancontrol, and coolercontrol bind deterministically by PCI BDF):
++ *
++ *   temp1_input ("max")  : highest of core and HBM/memory temperature (mC)
++ *   temp2_input ("core") : GPU core temperature (mC)
++ *   temp3_input ("hbm")  : HBM / memory temperature (mC)
++ *
++ * Multi-GPU ordering: during initial driver registration, probed GPUs are
++ * sorted by ascending unique PCI BDF key ((domain << 16) | (bus << 8) | devfn)
++ * and registered sequentially once parallel PCI probes complete, preventing
++ * non-deterministic hwmon ordering across boots.
++ *
++ * P8 / HBM low-power & RTD3 safety:
++ *   - Never wakes a suspended / GCOFF / uninitialized GPU (returns -ENODATA).
++ *   - Lazily enables GSP-RM RUSD thermal polling (written to host ADDR_SYSMEM,
++ *     never FB/HBM) on first hwmon read and automatically disables it after
++ *     30 s of hwmon inactivity.
++ *   - Caches each atomic (core, hbm) snapshot for 250 ms so reading temp1..3
++ *     together hits RM once and guarantees temp1 == max(temp2, temp3).
++ */
++#ifndef NV_CMP_HWMON_H
++#define NV_CMP_HWMON_H
++
++#ifdef CMP_HWMON_HOST_TEST
++#include <errno.h>
++#include <stdint.h>
++typedef int32_t  cmp_hwmon_s32;
++typedef int64_t  cmp_hwmon_s64;
++typedef uint32_t cmp_hwmon_u32;
++#else
++typedef NvS32 cmp_hwmon_s32;
++typedef NvS64 cmp_hwmon_s64;
++typedef NvU32 cmp_hwmon_u32;
++#endif
++
++#define CMP_HWMON_TEMP_MIN_MC  (-50000)
++#define CMP_HWMON_TEMP_MAX_MC  200000
++
++static inline cmp_hwmon_u32 cmp_hwmon_make_bdf_key(unsigned int domain,
++                                                   unsigned int bus,
++                                                   unsigned int devfn)
++{
++    return (((cmp_hwmon_u32)(domain & 0xFFFFU)) << 16) |
++           (((cmp_hwmon_u32)(bus & 0xFFU)) << 8) |
++           ((cmp_hwmon_u32)(devfn & 0xFFU));
++}
++
++static inline int cmp_hwmon_nvtemp_to_mc(cmp_hwmon_s32 nvtemp,
++                                         cmp_hwmon_s32 *out_mc)
++{
++    cmp_hwmon_s64 scaled;
++    cmp_hwmon_s32 mc;
++
++    if (out_mc == NULL)
++        return -EINVAL;
++
++    /* NvTemp is signed FXP24.8 degrees Celsius -> millidegrees Celsius */
++    scaled = (cmp_hwmon_s64)nvtemp * 1000LL;
++    scaled += (scaled >= 0) ? 128LL : -128LL;
++    mc = (cmp_hwmon_s32)(scaled / 256LL);
++    if (mc <= CMP_HWMON_TEMP_MIN_MC || mc >= CMP_HWMON_TEMP_MAX_MC)
++        return -ENODATA;
++
++    *out_mc = mc;
++    return 0;
++}
++
++static inline const char *cmp_hwmon_channel_label(int channel)
++{
++    switch (channel)
++    {
++        case 0:  return "max";
++        case 1:  return "core";
++        case 2:  return "hbm";
++        default: return NULL;
++    }
++}
++
++static inline int cmp_hwmon_select_channel(int channel,
++                                           int has_core, cmp_hwmon_s32 core_mc,
++                                           int has_hbm, cmp_hwmon_s32 hbm_mc,
++                                           long *out_val)
++{
++    if (out_val == NULL)
++        return -EINVAL;
++
++    switch (channel)
++    {
++        case 0: /* max(core, hbm) */
++            if (has_core && has_hbm)
++            {
++                *out_val = (core_mc >= hbm_mc) ? (long)core_mc : (long)hbm_mc;
++                return 0;
++            }
++            if (has_core)
++            {
++                *out_val = (long)core_mc;
++                return 0;
++            }
++            if (has_hbm)
++            {
++                *out_val = (long)hbm_mc;
++                return 0;
++            }
++            return -ENODATA;
++
++        case 1: /* core */
++            if (!has_core)
++                return -ENODATA;
++            *out_val = (long)core_mc;
++            return 0;
++
++        case 2: /* hbm / memory */
++            if (!has_hbm)
++                return -ENODATA;
++            *out_val = (long)hbm_mc;
++            return 0;
++
++        default:
++            return -EOPNOTSUPP;
++    }
++}
++
++#ifdef __KERNEL__
++
++#include <linux/errno.h>
++#include <linux/hwmon.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/pci.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++
++void cmp_hwmon_register_pending(void);
++
++#if IS_REACHABLE(CONFIG_HWMON)
++
++#define CMP_HWMON_CACHE_NS     250000000ULL /* 250 ms atomic snapshot window */
++#define CMP_HWMON_IDLE_OFF_MS  30000U       /* Disable RUSD poll after 30 s idle */
++
++struct cmp_hwmon_dev {
++    struct list_head list;
++    struct pci_dev *pdev;
++    nv_linux_state_t *nvl;
++    struct device *hwmon_dev;
++    struct mutex lock;
++    struct delayed_work idle_work;
++    u32 bdf_key;
++    u64 cache_ns;
++    nv_temp_info_t cache;
++    bool cache_valid;
++    bool poll_active;
++    bool removing;
++};
++
++static DEFINE_MUTEX(cmp_hwmon_list_lock);
++static LIST_HEAD(cmp_hwmon_list);
++static bool cmp_hwmon_init_done;
++
++static void cmp_hwmon_idle_fn(struct work_struct *work)
++{
++    struct cmp_hwmon_dev *entry =
++        container_of(to_delayed_work(work), struct cmp_hwmon_dev, idle_work);
++    nv_state_t *nv;
++    nvidia_stack_t *sp = NULL;
++
++    mutex_lock(&entry->lock);
++    if (!entry->removing && entry->poll_active && entry->nvl != NULL)
++    {
++        nv = NV_STATE_PTR(entry->nvl);
++        if (nv != NULL && !nv->removed)
++        {
++            if (nv_kmem_cache_alloc_stack(&sp) == 0)
++            {
++                rm_disable_gpu_hwmon_poll(sp, nv);
++                nv_kmem_cache_free_stack(sp);
++            }
++        }
++        entry->poll_active = false;
++        entry->cache_valid = false;
++    }
++    mutex_unlock(&entry->lock);
++}
++
++static umode_t cmp_hwmon_is_visible(const void *drvdata,
++                                    enum hwmon_sensor_types type,
++                                    u32 attr, int channel)
++{
++    if (type != hwmon_temp || channel < 0 || channel > 2)
++        return 0;
++
++    if (attr == hwmon_temp_input || attr == hwmon_temp_label)
++        return 0444;
++
++    return 0;
++}
++
++static int cmp_hwmon_read_string(struct device *dev,
++                                 enum hwmon_sensor_types type,
++                                 u32 attr, int channel, const char **str)
++{
++    const char *label;
++
++    if (type != hwmon_temp || attr != hwmon_temp_label)
++        return -EOPNOTSUPP;
++
++    label = cmp_hwmon_channel_label(channel);
++    if (label == NULL)
++        return -EOPNOTSUPP;
++
++    *str = label;
++    return 0;
++}
++
++static int cmp_hwmon_read(struct device *dev,
++                          enum hwmon_sensor_types type,
++                          u32 attr, int channel, long *val)
++{
++    struct cmp_hwmon_dev *entry = dev_get_drvdata(dev);
++    nv_state_t *nv;
++    u64 now;
++    int rc;
++
++    if (type != hwmon_temp || attr != hwmon_temp_input)
++        return -EOPNOTSUPP;
++
++    if (entry == NULL)
++        return -ENODEV;
++
++    mutex_lock(&entry->lock);
++    if (entry->removing || entry->nvl == NULL)
++    {
++        mutex_unlock(&entry->lock);
++        return -ENODEV;
++    }
++
++    nv = NV_STATE_PTR(entry->nvl);
++    if (nv == NULL || nv->removed)
++    {
++        mutex_unlock(&entry->lock);
++        return -ENODEV;
++    }
++
++    now = ktime_get_boottime_ns();
++    if (!entry->cache_valid || now < entry->cache_ns ||
++        (now - entry->cache_ns) >= CMP_HWMON_CACHE_NS)
++    {
++        nvidia_stack_t *sp = NULL;
++        nv_temp_info_t fresh;
++
++        memset(&fresh, 0, sizeof(fresh));
++        if (nv_kmem_cache_alloc_stack(&sp) != 0)
++        {
++            mutex_unlock(&entry->lock);
++            return -ENOMEM;
++        }
++
++        rm_get_gpu_temp_info(sp, nv, &fresh);
++        nv_kmem_cache_free_stack(sp);
++
++        entry->cache = fresh;
++        entry->cache_ns = now;
++        entry->cache_valid = (fresh.has_core || fresh.has_hbm) ? true : false;
++        if (entry->cache_valid)
++        {
++            entry->poll_active = true;
++            mod_delayed_work(system_wq, &entry->idle_work,
++                             msecs_to_jiffies(CMP_HWMON_IDLE_OFF_MS));
++        }
++    }
++    else if (entry->poll_active)
++    {
++        mod_delayed_work(system_wq, &entry->idle_work,
++                         msecs_to_jiffies(CMP_HWMON_IDLE_OFF_MS));
++    }
++
++    rc = cmp_hwmon_select_channel(channel,
++                                  entry->cache.has_core ? 1 : 0,
++                                  entry->cache.core_mc,
++                                  entry->cache.has_hbm ? 1 : 0,
++                                  entry->cache.hbm_mc,
++                                  val);
++    mutex_unlock(&entry->lock);
++    return rc;
++}
++
++static const struct hwmon_ops cmp_hwmon_ops = {
++    .is_visible  = cmp_hwmon_is_visible,
++    .read        = cmp_hwmon_read,
++    .read_string = cmp_hwmon_read_string,
++};
++
++/*
++ * Omit second const on pointer array so this compiles cleanly on both
++ * Linux < 6.7 (const struct hwmon_channel_info **) and Linux >= 6.7
++ * (const struct hwmon_channel_info * const *).
++ */
++static const struct hwmon_channel_info *cmp_hwmon_info[] = {
++    HWMON_CHANNEL_INFO(temp,
++                       HWMON_T_INPUT | HWMON_T_LABEL,
++                       HWMON_T_INPUT | HWMON_T_LABEL,
++                       HWMON_T_INPUT | HWMON_T_LABEL),
++    NULL
++};
++
++static const struct hwmon_chip_info cmp_hwmon_chip_info = {
++    .ops  = &cmp_hwmon_ops,
++    .info = cmp_hwmon_info,
++};
++
++static void cmp_hwmon_register_one(struct cmp_hwmon_dev *entry)
++{
++    struct device *hdev;
++
++    if (entry->hwmon_dev != NULL)
++        return;
++
++    hdev = hwmon_device_register_with_info(&entry->pdev->dev,
++                                           "nvidia",
++                                           entry,
++                                           &cmp_hwmon_chip_info,
++                                           NULL);
++    if (IS_ERR(hdev))
++    {
++        nv_printf(NV_DBG_WARNINGS,
++                  "NVRM: CMP hwmon %04x:%02x:%02x.%x: registration failed (err=%ld)\n",
++                  pci_domain_nr(entry->pdev->bus),
++                  entry->pdev->bus->number,
++                  PCI_SLOT(entry->pdev->devfn),
++                  PCI_FUNC(entry->pdev->devfn),
++                  PTR_ERR(hdev));
++        return;
++    }
++
++    entry->hwmon_dev = hdev;
++    nv_printf(NV_DBG_ERRORS,
++              "NVRM: CMP hwmon %04x:%02x:%02x.%x: registered %s (temp1=max, temp2=core, temp3=hbm)\n",
++              pci_domain_nr(entry->pdev->bus),
++              entry->pdev->bus->number,
++              PCI_SLOT(entry->pdev->devfn),
++              PCI_FUNC(entry->pdev->devfn),
++              dev_name(hdev));
++}
++
++static void cmp_hwmon_insert_sorted_locked(struct cmp_hwmon_dev *entry)
++{
++    struct cmp_hwmon_dev *pos;
++
++    list_for_each_entry(pos, &cmp_hwmon_list, list)
++    {
++        if (entry->bdf_key < pos->bdf_key)
++        {
++            list_add_tail(&entry->list, &pos->list);
++            return;
++        }
++    }
++    list_add_tail(&entry->list, &cmp_hwmon_list);
++}
++
++static void cmp_hwmon_probe(struct pci_dev *pdev, nv_linux_state_t *nvl)
++{
++    struct cmp_hwmon_dev *entry, *existing;
++    bool register_now;
++
++    if (pdev == NULL || nvl == NULL || !cmp170hx_want_hwmon())
++        return;
++
++    entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++    if (entry == NULL)
++        return;
++
++    entry->pdev = pdev;
++    entry->nvl = nvl;
++    entry->bdf_key = cmp_hwmon_make_bdf_key(pci_domain_nr(pdev->bus),
++                                            pdev->bus->number,
++                                            pdev->devfn);
++    mutex_init(&entry->lock);
++    INIT_DELAYED_WORK(&entry->idle_work, cmp_hwmon_idle_fn);
++
++    mutex_lock(&cmp_hwmon_list_lock);
++    list_for_each_entry(existing, &cmp_hwmon_list, list)
++    {
++        if (existing->pdev == pdev)
++        {
++            mutex_unlock(&cmp_hwmon_list_lock);
++            kfree(entry);
++            return;
++        }
++    }
++    cmp_hwmon_insert_sorted_locked(entry);
++    register_now = cmp_hwmon_init_done;
++    if (register_now)
++        cmp_hwmon_register_one(entry);
++    mutex_unlock(&cmp_hwmon_list_lock);
++}
++
++void cmp_hwmon_register_pending(void)
++{
++    struct cmp_hwmon_dev *entry;
++
++    mutex_lock(&cmp_hwmon_list_lock);
++    cmp_hwmon_init_done = true;
++    if (cmp170hx_want_hwmon())
++    {
++        list_for_each_entry(entry, &cmp_hwmon_list, list)
++        {
++            cmp_hwmon_register_one(entry);
++        }
++    }
++    mutex_unlock(&cmp_hwmon_list_lock);
++}
++
++static void cmp_hwmon_remove(struct pci_dev *pdev)
++{
++    struct cmp_hwmon_dev *entry = NULL, *cur;
++    nv_state_t *nv;
++
++    if (pdev == NULL)
++        return;
++
++    mutex_lock(&cmp_hwmon_list_lock);
++    list_for_each_entry(cur, &cmp_hwmon_list, list)
++    {
++        if (cur->pdev == pdev)
++        {
++            list_del(&cur->list);
++            entry = cur;
++            break;
++        }
++    }
++    mutex_unlock(&cmp_hwmon_list_lock);
++
++    if (entry == NULL)
++        return;
++
++    mutex_lock(&entry->lock);
++    entry->removing = true;
++    mutex_unlock(&entry->lock);
++
++    if (entry->hwmon_dev != NULL)
++    {
++        hwmon_device_unregister(entry->hwmon_dev);
++        entry->hwmon_dev = NULL;
++    }
++
++    cancel_delayed_work_sync(&entry->idle_work);
++
++    if (entry->poll_active && entry->nvl != NULL)
++    {
++        nv = NV_STATE_PTR(entry->nvl);
++        if (nv != NULL && !nv->removed)
++        {
++            nvidia_stack_t *sp = NULL;
++            if (nv_kmem_cache_alloc_stack(&sp) == 0)
++            {
++                rm_disable_gpu_hwmon_poll(sp, nv);
++                nv_kmem_cache_free_stack(sp);
++            }
++        }
++        entry->poll_active = false;
++    }
++
++    kfree(entry);
++}
++
++#else /* !IS_REACHABLE(CONFIG_HWMON) */
++
++static inline void cmp_hwmon_probe(struct pci_dev *pdev, nv_linux_state_t *nvl) {}
++static inline void cmp_hwmon_remove(struct pci_dev *pdev) {}
++void cmp_hwmon_register_pending(void) {}
++
++#endif /* IS_REACHABLE(CONFIG_HWMON) */
++
++#endif /* __KERNEL__ */
++
++#endif /* NV_CMP_HWMON_H */
+diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
+--- a/kernel-open/nvidia/nv-pci.c
++++ b/kernel-open/nvidia/nv-pci.c
+@@ -71,6 +71,7 @@
+ int cmp_p8_min_mhz = 135;
+ int cmp_hbm_idle_ms = 5000;
+ int cmp_p2p = 1;
++int cmp_hwmon = 1;
+ char *cmp_bdf = "";
+ 
+ module_param(cmp_auto, int, 0444);
+@@ -112,6 +113,9 @@
+ module_param(cmp_p2p, int, 0444);
+ MODULE_PARM_DESC(cmp_p2p,
+     "CMP 170HX: native PCIe mailbox P2P unlock via P2P PLM + SYS decode trap 30 (1=enabled default, 0=disabled)");
++module_param(cmp_hwmon, int, 0444);
++MODULE_PARM_DESC(cmp_hwmon,
++    "CMP 170HX / NVIDIA: expose GPU temperatures via Linux hwmon (temp1=max, temp2=core, temp3=hbm; 1=enabled default, 0=disabled)");
+ module_param(cmp_bdf, charp, 0444);
+ MODULE_PARM_DESC(cmp_bdf,
+     "CMP 170HX: comma-separated PCI BDF filter for advanced unlocks, e.g. 0000:01:00.0 (empty=all CMP 170HX GPUs)");
+@@ -134,6 +138,7 @@
+ int cmp170hx_get_p8_min_mhz(void);
+ unsigned int cmp170hx_get_hbm_idle_ms(void);
+ int cmp170hx_want_p2p(void);
++int cmp170hx_want_hwmon(void);
+ 
+ int cmp170hx_bdf_matches(unsigned int domain, unsigned int bus,
+                          unsigned int dev, unsigned int fn)
+@@ -273,7 +278,13 @@
+     return (cmp_p2p != 0) ? 1 : 0;
+ }
+ 
++int cmp170hx_want_hwmon(void)
++{
++    return (cmp_hwmon != 0) ? 1 : 0;
++}
++
+ #include "nv-cmp-hbm.h"
++#include "nv-cmp-hwmon.h"
+ 
+ #define CMP_FUSE_MAP_SIZE              0x00830000U
+ #define CMP_PMC_BOOT_0                 0x00000000U
+@@ -3546,6 +3557,7 @@
+     nvidia_modeset_probe(nvl);
+ 
+     cmp_hbm_worker_start(pci_dev);
++    cmp_hwmon_probe(pci_dev, nvl);
+ 
+     /*
+      * Dynamic power management should be enabled as the last step.
+@@ -3703,6 +3715,7 @@
+         return;
+     }
+ 
++    cmp_hwmon_remove(pci_dev);
+     cmp_hbm_worker_stop(pci_dev);
+ 
+     nv = NV_STATE_PTR(nvl);
+diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -676,6 +676,8 @@
+     nv_pci_unregister_driver();
+ }
+ 
++extern void cmp_hwmon_register_pending(void);
++
+ static int __init
+ nv_drivers_init(void)
+ {
+@@ -689,6 +691,8 @@
+         goto exit;
+     }
+ 
++    cmp_hwmon_register_pending();
++
+ #if NV_SUPPORTS_PLATFORM_DEVICE
+     rc = nv_platform_register_driver();
+     if (rc < 0)
+diff --git a/src/nvidia/arch/nvalloc/unix/include/nv.h b/src/nvidia/arch/nvalloc/unix/include/nv.h
+--- a/src/nvidia/arch/nvalloc/unix/include/nv.h
++++ b/src/nvidia/arch/nvalloc/unix/include/nv.h
+@@ -785,6 +785,14 @@
+     const char *db_support;
+ } nv_power_info_t;
+ 
++typedef struct
++{
++    NvS32  core_mc;
++    NvS32  hbm_mc;
++    NvBool has_core;
++    NvBool has_hbm;
++} nv_temp_info_t;
++
+ typedef enum
+ {
+     NV_MEMORY_TYPE_SYSTEM,      /* Memory mapped for ROM, SBIOS and physical RAM. */
+@@ -1297,6 +1305,8 @@
+ void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_dynamic_power_mode_t);
+ NV_STATUS  NV_API_CALL rm_transition_dynamic_power(nvidia_stack_t *, nv_state_t *, NvBool, NvBool *);
+ void       NV_API_CALL rm_get_power_info(nvidia_stack_t *, nv_state_t *, nv_power_info_t *);
++void       NV_API_CALL rm_get_gpu_temp_info(nvidia_stack_t *, nv_state_t *, nv_temp_info_t *);
++void       NV_API_CALL rm_disable_gpu_hwmon_poll(nvidia_stack_t *, nv_state_t *);
+ 
+ void       NV_API_CALL rm_acpi_notify(nvidia_stack_t *, nv_state_t *, NvU32);
+ void       NV_API_CALL rm_acpi_nvpcf_notify(nvidia_stack_t *);
+diff --git a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
+--- a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
++++ b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
+@@ -92,6 +92,8 @@
+ #include <ctrl/ctrl0080/ctrl0080gpu.h>
+ #include <ctrl/ctrl2080/ctrl2080unix.h>
+ #include <gpu/timer/objtmr.h>
++#include <class/cl00de.h>
++#include <ctrl/ctrl2080/ctrl2080thermal.h>
+ 
+ 
+ // mask holding dynamic power supported GPUs
+@@ -3270,3 +3272,308 @@
+     powerInfo->db_support = pDbStatus;
+ }
+ 
++extern NV_STATUS gpuRusdEnableHwmonThermalPoll(OBJGPU *pGpu);
++extern void gpuRusdDisableHwmonThermalPoll(OBJGPU *pGpu);
++extern void gpuRusdClearHwmonThermalPollMask(OBJGPU *pGpu);
++
++static NvBool
++_cmpReadRusdTempMc(
++    NV00DE_SHARED_DATA    *pShared,
++    RUSD_TEMPERATURE_TYPE  type,
++    NvS32                 *pOutMc
++)
++{
++    RUSD_TEMPERATURE sample;
++    NvS64 scaled;
++    NvS32 mc;
++
++    portMemSet(&sample, 0, sizeof(sample));
++    if (!RUSD_READ_DATA(pShared, temperatures[type], &sample))
++        return NV_FALSE;
++    if (!RusdIsSeqValid(sample.lastModifiedTimestamp))
++        return NV_FALSE;
++
++    /* NvTemp is signed FXP24.8 degrees Celsius -> millidegrees Celsius */
++    scaled = (NvS64)sample.temperature * 1000LL;
++    scaled += (scaled >= 0) ? 128LL : -128LL;
++    mc = (NvS32)(scaled / 256LL);
++    if (mc <= -50000 || mc >= 200000)
++        return NV_FALSE;
++
++    *pOutMc = mc;
++    return NV_TRUE;
++}
++
++static void
++_cmpQueryThermalFallback(
++    OBJGPU         *pGpu,
++    nv_temp_info_t *pOut
++)
++{
++    RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
++    NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS *pParams;
++    NvU32 numSensors, i, count;
++    NvU32 targetIdx[8];
++    NvU32 targetType[8];
++    NvS32 readings[8];
++    NvBool readingOk[8];
++    NvBool targetOk[8];
++
++    if (pRmApi == NULL)
++        return;
++
++    pParams = portMemAllocNonPaged(sizeof(*pParams));
++    if (pParams == NULL)
++        return;
++
++    portMemSet(pParams, 0, sizeof(*pParams));
++    pParams->clientAPIVersion = THERMAL_SYSTEM_API_VER;
++    pParams->clientAPIRevision = THERMAL_SYSTEM_API_REV;
++    pParams->clientInstructionSizeOf = sizeof(NV2080_CTRL_THERMAL_SYSTEM_INSTRUCTION);
++    pParams->executeFlags = NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_FLAGS_IGNORE_FAIL;
++    pParams->instructionListSize = 1U;
++    pParams->instructionList[0].opcode =
++        NV2080_CTRL_THERMAL_SYSTEM_GET_INFO_SENSORS_AVAILABLE_OPCODE;
++
++    if (pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
++                        NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYSICAL,
++                        pParams, sizeof(*pParams)) != NV_OK ||
++        !pParams->instructionList[0].executed ||
++        pParams->instructionList[0].result != NV_OK)
++    {
++        portMemFree(pParams);
++        return;
++    }
++
++    numSensors = pParams->instructionList[0].operands.getInfoSensorsAvailable.availableSensors;
++    if (numSensors == 0U)
++    {
++        portMemFree(pParams);
++        return;
++    }
++    if (numSensors > 8U)
++        numSensors = 8U;
++
++    portMemSet(pParams, 0, sizeof(*pParams));
++    pParams->clientAPIVersion = THERMAL_SYSTEM_API_VER;
++    pParams->clientAPIRevision = THERMAL_SYSTEM_API_REV;
++    pParams->clientInstructionSizeOf = sizeof(NV2080_CTRL_THERMAL_SYSTEM_INSTRUCTION);
++    pParams->executeFlags = NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_FLAGS_IGNORE_FAIL;
++    pParams->instructionListSize = numSensors * 2U;
++    for (i = 0U; i < numSensors; i++)
++    {
++        pParams->instructionList[i * 2U].opcode =
++            NV2080_CTRL_THERMAL_SYSTEM_GET_INFO_SENSOR_TARGET_OPCODE;
++        pParams->instructionList[i * 2U].operands.getInfoSensorTarget.sensorIndex = i;
++        pParams->instructionList[i * 2U + 1U].opcode =
++            NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE;
++        pParams->instructionList[i * 2U + 1U].operands.getStatusSensorReading.sensorIndex = i;
++    }
++
++    if (pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
++                        NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYSICAL,
++                        pParams, sizeof(*pParams)) != NV_OK)
++    {
++        portMemFree(pParams);
++        return;
++    }
++
++    for (i = 0U; i < numSensors; i++)
++    {
++        targetOk[i] = pParams->instructionList[i * 2U].executed &&
++                      (pParams->instructionList[i * 2U].result == NV_OK);
++        targetIdx[i] = pParams->instructionList[i * 2U].operands.getInfoSensorTarget.targetIndex;
++        readingOk[i] = pParams->instructionList[i * 2U + 1U].executed &&
++                       (pParams->instructionList[i * 2U + 1U].result == NV_OK);
++        readings[i] = pParams->instructionList[i * 2U + 1U].operands.getStatusSensorReading.value;
++        targetType[i] = NV2080_CTRL_THERMAL_SYSTEM_TARGET_NONE;
++    }
++
++    portMemSet(pParams, 0, sizeof(*pParams));
++    pParams->clientAPIVersion = THERMAL_SYSTEM_API_VER;
++    pParams->clientAPIRevision = THERMAL_SYSTEM_API_REV;
++    pParams->clientInstructionSizeOf = sizeof(NV2080_CTRL_THERMAL_SYSTEM_INSTRUCTION);
++    pParams->executeFlags = NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_FLAGS_IGNORE_FAIL;
++    count = 0U;
++    for (i = 0U; i < numSensors; i++)
++    {
++        if (targetOk[i] && readingOk[i])
++        {
++            pParams->instructionList[count].opcode =
++                NV2080_CTRL_THERMAL_SYSTEM_GET_INFO_TARGET_TYPE_OPCODE;
++            pParams->instructionList[count].operands.getInfoTargetType.targetIndex = targetIdx[i];
++            count++;
++        }
++    }
++    pParams->instructionListSize = count;
++
++    if (count > 0U &&
++        pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
++                        NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYSICAL,
++                        pParams, sizeof(*pParams)) == NV_OK)
++    {
++        NvU32 idx = 0U;
++        for (i = 0U; i < numSensors; i++)
++        {
++            if (!(targetOk[i] && readingOk[i]))
++                continue;
++            if (pParams->instructionList[idx].executed &&
++                pParams->instructionList[idx].result == NV_OK)
++            {
++                targetType[i] = pParams->instructionList[idx].operands.getInfoTargetType.type;
++            }
++            idx++;
++        }
++    }
++
++    for (i = 0U; i < numSensors; i++)
++    {
++        NvS32 mc;
++        if (!readingOk[i] || readings[i] <= -50 || readings[i] >= 200)
++            continue;
++        mc = readings[i] * 1000;
++        if (targetType[i] == NV2080_CTRL_THERMAL_SYSTEM_TARGET_GPU)
++        {
++            if (!pOut->has_core || mc > pOut->core_mc)
++            {
++                pOut->core_mc = mc;
++                pOut->has_core = NV_TRUE;
++            }
++        }
++        else if (targetType[i] == NV2080_CTRL_THERMAL_SYSTEM_TARGET_MEMORY)
++        {
++            if (!pOut->has_hbm || mc > pOut->hbm_mc)
++            {
++                pOut->hbm_mc = mc;
++                pOut->has_hbm = NV_TRUE;
++            }
++        }
++    }
++
++    portMemFree(pParams);
++}
++
++void NV_API_CALL rm_get_gpu_temp_info(
++    nvidia_stack_t *sp,
++    nv_state_t     *pNv,
++    nv_temp_info_t *pTempInfo
++)
++{
++    THREAD_STATE_NODE threadState;
++    void             *fp;
++    GPU_MASK          gpuMask;
++    nv_temp_info_t    out;
++
++    if (pTempInfo == NULL)
++        return;
++
++    portMemSet(&out, 0, sizeof(out));
++
++    NV_ENTER_RM_RUNTIME(sp, fp);
++    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
++
++    if (rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DYN_POWER) == NV_OK)
++    {
++        OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(pNv);
++
++        if ((pGpu != NULL) &&
++            (rmGpuGroupLockAcquire(pGpu->gpuInstance, GPU_LOCK_GRP_SUBDEVICE,
++                                   GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DYN_POWER,
++                                   &gpuMask) == NV_OK))
++        {
++            if (FULL_GPU_SANITY_CHECK(pGpu) &&
++                !pGpu->getProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERED) &&
++                !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
++            {
++                NV00DE_SHARED_DATA *pShared =
++                    (NV00DE_SHARED_DATA *)pGpu->userSharedData.pMapBuffer;
++
++                if (pShared != NULL)
++                {
++                    NvS32 valMc = 0;
++
++                    (void)gpuRusdEnableHwmonThermalPoll(pGpu);
++
++                    if (_cmpReadRusdTempMc(pShared, RUSD_TEMPERATURE_TYPE_GPU, &valMc))
++                    {
++                        out.core_mc = valMc;
++                        out.has_core = NV_TRUE;
++                    }
++
++                    if (_cmpReadRusdTempMc(pShared, RUSD_TEMPERATURE_TYPE_HBM, &valMc))
++                    {
++                        out.hbm_mc = valMc;
++                        out.has_hbm = NV_TRUE;
++                    }
++
++                    if (_cmpReadRusdTempMc(pShared, RUSD_TEMPERATURE_TYPE_MEMORY, &valMc))
++                    {
++                        if (!out.has_hbm || valMc > out.hbm_mc)
++                        {
++                            out.hbm_mc = valMc;
++                            out.has_hbm = NV_TRUE;
++                        }
++                    }
++                }
++
++                if (!out.has_core)
++                {
++                    _cmpQueryThermalFallback(pGpu, &out);
++                }
++            }
++
++            rmGpuGroupLockRelease(gpuMask, GPUS_LOCK_FLAGS_NONE);
++        }
++
++        rmapiLockRelease();
++    }
++
++    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
++    NV_EXIT_RM_RUNTIME(sp, fp);
++
++    *pTempInfo = out;
++}
++
++void NV_API_CALL rm_disable_gpu_hwmon_poll(
++    nvidia_stack_t *sp,
++    nv_state_t     *pNv
++)
++{
++    THREAD_STATE_NODE threadState;
++    void             *fp;
++    GPU_MASK          gpuMask;
++
++    NV_ENTER_RM_RUNTIME(sp, fp);
++    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
++
++    if (rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DYN_POWER) == NV_OK)
++    {
++        OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(pNv);
++
++        if ((pGpu != NULL) &&
++            (rmGpuGroupLockAcquire(pGpu->gpuInstance, GPU_LOCK_GRP_SUBDEVICE,
++                                   GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DYN_POWER,
++                                   &gpuMask) == NV_OK))
++        {
++            if (FULL_GPU_SANITY_CHECK(pGpu) &&
++                !pGpu->getProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERED) &&
++                !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
++            {
++                gpuRusdDisableHwmonThermalPoll(pGpu);
++            }
++            else
++            {
++                gpuRusdClearHwmonThermalPollMask(pGpu);
++            }
++
++            rmGpuGroupLockRelease(gpuMask, GPUS_LOCK_FLAGS_NONE);
++        }
++
++        rmapiLockRelease();
++    }
++
++    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
++    NV_EXIT_RM_RUNTIME(sp, fp);
++}
++
++
+diff --git a/src/nvidia/exports_link_command.txt b/src/nvidia/exports_link_command.txt
+--- a/src/nvidia/exports_link_command.txt
++++ b/src/nvidia/exports_link_command.txt
+@@ -209,6 +209,8 @@
+ --undefined=rm_transition_dynamic_power
+ --undefined=rm_acpi_notify
+ --undefined=rm_get_power_info
++--undefined=rm_get_gpu_temp_info
++--undefined=rm_disable_gpu_hwmon_poll
+ --undefined=rm_disable_iomap_wc
+ --undefined=rm_is_altstack_in_use
+ --undefined=rm_acpi_nvpcf_notify
+diff --git a/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c b/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c
+--- a/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c
++++ b/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c
+@@ -47,6 +47,7 @@
+ static inline void _gpushareddataUpdateSeqOpen(PORT_ATOMIC NvU64 *pSeq);
+ static inline void _gpushareddataUpdateSeqClose(PORT_ATOMIC NvU64 *pSeq);
+ static NV_STATUS _handlePollMaskHelper(OBJGPU *, NvBool, NvBool);
++static NvU32 g_cmpHwmonRusdGpuMask = 0U;
+ 
+ //
+ // A subtle difference between vGPU and MODS/CC is that we create RUSD memory for vGPU
+@@ -451,6 +452,9 @@
+ {
+     GpuSharedDataMap *pData = &pGpu->userSharedData;
+ 
++    if (pGpu->gpuInstance < 32U)
++        g_cmpHwmonRusdGpuMask &= ~NVBIT(pGpu->gpuInstance);
++
+     if (pData->pMemDesc == NULL)
+         return;
+ 
+@@ -635,6 +639,12 @@
+ 
+     polledDataMask |= permanentPolledDataMask;
+ 
++    if ((pGpu->gpuInstance < 32U) &&
++        ((g_cmpHwmonRusdGpuMask & NVBIT(pGpu->gpuInstance)) != 0U))
++    {
++        polledDataMask |= NV00DE_RUSD_POLL_THERMAL;
++    }
++
+     //
+     // If this is not a polling interval request, the calculated polling
+     // interval should be the same as the global polling interval.
+@@ -652,6 +662,68 @@
+     return status;
+ }
+ 
++NV_STATUS
++gpuRusdEnableHwmonThermalPoll
++(
++    OBJGPU *pGpu
++)
++{
++    NV_STATUS status;
++    NvU32 prevMask;
++
++    if ((pGpu == NULL) || (pGpu->gpuInstance >= 32U))
++        return NV_ERR_INVALID_ARGUMENT;
++
++    if (!_rusdPollingSupported(pGpu) ||
++        (pGpu->userSharedData.pMapBuffer == NULL) ||
++        (pGpu->userSharedData.defaultPollingIntervalMs == 0U))
++        return NV_ERR_NOT_SUPPORTED;
++
++    if (((g_cmpHwmonRusdGpuMask & NVBIT(pGpu->gpuInstance)) != 0U) &&
++        ((pGpu->userSharedData.lastPolledDataMask & NV00DE_RUSD_POLL_THERMAL) != 0ULL))
++        return NV_OK;
++
++    prevMask = g_cmpHwmonRusdGpuMask;
++    g_cmpHwmonRusdGpuMask |= NVBIT(pGpu->gpuInstance);
++    status = _handlePollMaskHelper(pGpu, NV_FALSE, NV_FALSE);
++    if (status != NV_OK)
++        g_cmpHwmonRusdGpuMask = prevMask;
++
++    return status;
++}
++
++void
++gpuRusdClearHwmonThermalPollMask
++(
++    OBJGPU *pGpu
++)
++{
++    if ((pGpu != NULL) && (pGpu->gpuInstance < 32U))
++        g_cmpHwmonRusdGpuMask &= ~NVBIT(pGpu->gpuInstance);
++}
++
++void
++gpuRusdDisableHwmonThermalPoll
++(
++    OBJGPU *pGpu
++)
++{
++    if ((pGpu == NULL) || (pGpu->gpuInstance >= 32U))
++        return;
++
++    if ((g_cmpHwmonRusdGpuMask & NVBIT(pGpu->gpuInstance)) == 0U)
++        return;
++
++    g_cmpHwmonRusdGpuMask &= ~NVBIT(pGpu->gpuInstance);
++
++    if (_rusdPollingSupported(pGpu) &&
++        (pGpu->userSharedData.pMapBuffer != NULL) &&
++        (pGpu->userSharedData.defaultPollingIntervalMs != 0U))
++    {
++        (void)_handlePollMaskHelper(pGpu, NV_FALSE, NV_FALSE);
++    }
++}
++
+ static void
+ _gpuRusdRequestPermanentDataPollCallback
+ (

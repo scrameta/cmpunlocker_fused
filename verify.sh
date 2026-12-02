@@ -121,7 +121,7 @@ done
 
 step "Checking unlock logs and installed profile"
 if [[ -r /sys/module/nvidia/parameters/cmp_auto ]]; then
-    info "Active nvidia cmp_* options: cmp_auto=$(cat /sys/module/nvidia/parameters/cmp_auto 2>/dev/null) cmp_unlock_vram=$(cat /sys/module/nvidia/parameters/cmp_unlock_vram 2>/dev/null) cmp_unlock_sm=$(cat /sys/module/nvidia/parameters/cmp_unlock_sm 2>/dev/null) cmp_max_pcie_gen=$(cat /sys/module/nvidia/parameters/cmp_max_pcie_gen 2>/dev/null) cmp_bar1_gb=$(cat /sys/module/nvidia/parameters/cmp_bar1_gb 2>/dev/null) cmp_p2p=$(cat /sys/module/nvidia/parameters/cmp_p2p 2>/dev/null || echo '?') cmp_p8_low_power=$(cat /sys/module/nvidia/parameters/cmp_p8_low_power 2>/dev/null || echo '?') cmp_p8_vbios=$(cat /sys/module/nvidia/parameters/cmp_p8_vbios 2>/dev/null || echo '?') cmp_hbm_governor=$(cat /sys/module/nvidia/parameters/cmp_hbm_governor 2>/dev/null || echo '?') cmp_p8_min_mhz=$(cat /sys/module/nvidia/parameters/cmp_p8_min_mhz 2>/dev/null || echo '?') cmp_hbm_idle_ms=$(cat /sys/module/nvidia/parameters/cmp_hbm_idle_ms 2>/dev/null || echo '?') cmp_hbm_min_cycles=$(cat /sys/module/nvidia/parameters/cmp_hbm_min_cycles 2>/dev/null || echo '?')"
+    info "Active nvidia cmp_* options: cmp_auto=$(cat /sys/module/nvidia/parameters/cmp_auto 2>/dev/null) cmp_unlock_vram=$(cat /sys/module/nvidia/parameters/cmp_unlock_vram 2>/dev/null) cmp_unlock_sm=$(cat /sys/module/nvidia/parameters/cmp_unlock_sm 2>/dev/null) cmp_max_pcie_gen=$(cat /sys/module/nvidia/parameters/cmp_max_pcie_gen 2>/dev/null) cmp_bar1_gb=$(cat /sys/module/nvidia/parameters/cmp_bar1_gb 2>/dev/null) cmp_p2p=$(cat /sys/module/nvidia/parameters/cmp_p2p 2>/dev/null || echo '?') cmp_hwmon=$(cat /sys/module/nvidia/parameters/cmp_hwmon 2>/dev/null || echo '?') cmp_p8_low_power=$(cat /sys/module/nvidia/parameters/cmp_p8_low_power 2>/dev/null || echo '?') cmp_p8_vbios=$(cat /sys/module/nvidia/parameters/cmp_p8_vbios 2>/dev/null || echo '?') cmp_hbm_governor=$(cat /sys/module/nvidia/parameters/cmp_hbm_governor 2>/dev/null || echo '?') cmp_p8_min_mhz=$(cat /sys/module/nvidia/parameters/cmp_p8_min_mhz 2>/dev/null || echo '?') cmp_hbm_idle_ms=$(cat /sys/module/nvidia/parameters/cmp_hbm_idle_ms 2>/dev/null || echo '?') cmp_hbm_min_cycles=$(cat /sys/module/nvidia/parameters/cmp_hbm_min_cycles 2>/dev/null || echo '?')"
     p_auto="$(cat /sys/module/nvidia/parameters/cmp_auto 2>/dev/null || echo 0)"
     p8_lp="$(cat /sys/module/nvidia/parameters/cmp_p8_low_power 2>/dev/null || echo -1)"
     p8_vb="$(cat /sys/module/nvidia/parameters/cmp_p8_vbios 2>/dev/null || echo -1)"
@@ -138,7 +138,17 @@ if [[ -r /sys/module/nvidia/parameters/cmp_auto ]]; then
         fi
     fi
 fi
-sec2_logs="$(dmesg 2>/dev/null | grep -E 'SEC2_DEBUG|CMP (SW-IFF|fuse|PCIe|BAR1|P2P|P8|HBM)' || true)"
+for bdf in "${GPU_BDFS[@]}"; do
+    for hdir in /sys/bus/pci/devices/"${bdf}"/hwmon/hwmon*; do
+        [[ -d "${hdir}" ]] || continue
+        hname="$(cat "${hdir}/name" 2>/dev/null || echo '?')"
+        t1="$(cat "${hdir}/temp1_input" 2>/dev/null || echo 'N/A')"
+        t2="$(cat "${hdir}/temp2_input" 2>/dev/null || echo 'N/A')"
+        t3="$(cat "${hdir}/temp3_input" 2>/dev/null || echo 'N/A')"
+        info "hwmon ${bdf} ($(basename "${hdir}"), name=${hname}): max=${t1} core=${t2} hbm=${t3} mC"
+    done
+done
+sec2_logs="$(dmesg 2>/dev/null | grep -E 'SEC2_DEBUG|CMP (SW-IFF|fuse|PCIe|BAR1|P2P|P8|HBM|hwmon)' || true)"
 if [[ -n "${sec2_logs}" ]]; then
     ok "dmesg contains CMP unlock logs"
     info "Sample:"

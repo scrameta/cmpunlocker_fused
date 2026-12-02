@@ -50,3 +50,12 @@ def test_patches_apply(version):
         gsp_c = (src / "src" / "nvidia" / "src" / "kernel" / "gpu" / "gsp" / "kernel_gsp.c").read_text()
         assert "p2pTable[]" in gsp_c
         assert "extern int cmp170hx_want_p2p(void);" in gsp_c
+        assert "int cmp_hwmon = 1;" in nv_pci
+        assert "module_param(cmp_hwmon, int, 0444);" in nv_pci
+        assert '#include "nv-cmp-hwmon.h"' in nv_pci
+        nv_c = (src / "kernel-open" / "nvidia" / "nv.c").read_text()
+        assert "cmp_hwmon_register_pending();" in nv_c
+        dyn_c = (src / "src" / "nvidia" / "arch" / "nvalloc" / "unix" / "src" / "dynamic-power.c").read_text()
+        assert "rm_get_gpu_temp_info(" in dyn_c
+        assert "rm_disable_gpu_hwmon_poll(" in dyn_c
+        assert (src / "kernel-open" / "nvidia" / "nv-cmp-hwmon.h").is_file()
