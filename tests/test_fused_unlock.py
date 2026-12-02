@@ -371,3 +371,22 @@ int main(void)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "ALL GEOMETRY + BAR1 TESTS PASSED" in r.stdout
 
+
+def test_install_sh_modprobe_before_reload_and_initramfs():
+    install_sh = (repo.ROOT / "install.sh").read_text()
+    build_sh = (repo.ROOT / "driver" / "build.sh").read_text()
+
+    assert "CMPUNLOCKER_SKIP_INITRAMFS=1" in install_sh
+    assert "CMPUNLOCKER_SKIP_RELOAD=1" in install_sh
+    assert 'CMPUNLOCKER_SKIP_INITRAMFS:-0' in build_sh
+    assert 'CMPUNLOCKER_SKIP_RELOAD:-0' in build_sh
+
+    build_pos = install_sh.index('driver/build.sh"')
+    modprobe_pos = install_sh.index("cat > /etc/modprobe.d/cmp-pcie-gen2.conf <<EOF")
+    reload_pos = install_sh.index("reload_nvidia_modules ")
+    passthrough_pos = install_sh.index('tools/passthrough-setup.sh"')
+    initramfs_pos = install_sh.index("rebuild_initramfs ")
+
+    assert build_pos < modprobe_pos < reload_pos < passthrough_pos < initramfs_pos
+
+

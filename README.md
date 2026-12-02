@@ -199,7 +199,7 @@ nvidia-smi topo -p2p w
 
 - **`OK`**: Native P2P is active. Verify actual peer data integrity (peer copies + SM remote loads/stores, e.g. `p2p-integrity`) and measure with `p2pBandwidthLatencyTest`.
 - **`GNS`** (GPU not supported): Check `sudo dmesg | grep 'CMP P2P'` and verify `cmp_p2p=1`.
-- **`CNS`** (Chipset not supported): The GPU side is unlocked, but NVIDIA's chipset allowlist does not recognize the motherboard. On platforms whose root complex actually routes peer traffic, pass `--force-p2p` to `install.sh` (or append `;ForceP2P=0x11` inside `NVreg_RegistryDwords` in `/etc/modprobe.d/cmp-pcie-gen2.conf`) and reboot. `ForceP2P=0x11` bypasses all driver P2P checks (enabling reads and writes while leaving atomics off), so only use it when all GPUs are P2P-unlocked and always run a content integrity test afterward.
+- **`CNS`** (Chipset not supported): The GPU side is unlocked, but NVIDIA's chipset allowlist does not recognize the motherboard. On platforms whose root complex actually routes peer traffic, pass `--force-p2p` to `install.sh` (or append `;ForceP2P=0x11` inside `NVreg_RegistryDwords` in `/etc/modprobe.d/cmp-pcie-gen2.conf`, rebuild initramfs, and reboot). `ForceP2P=0x11` bypasses all driver P2P checks (enabling reads and writes while leaving atomics off), so only use it when all GPUs are P2P-unlocked and always run a content integrity test afterward.
 - **IOMMU & ACS note:** P2P throughput and reachability depend on PCIe topology (same root complex / PCIe switch), ACS settings, and IOMMU mode (`iommu=pt` or `iommu=off` on bare metal).
 
 ### Install &amp; Configuration Examples
@@ -227,7 +227,7 @@ sudo ./install.sh --p8-low-power
 sudo ./install.sh --unlock-vram --unlock-sm --pcie-gen=4 --p8-low-power --hbm-idle-ms=30000
 ```
 
-You can also change options anytime without rebuilding by editing `/etc/modprobe.d/cmp-pcie-gen2.conf` and rebooting:
+You can also change options anytime without rebuilding the driver by editing `/etc/modprobe.d/cmp-pcie-gen2.conf`, rebuilding your initramfs (`sudo update-initramfs -u`, `sudo dracut --force`, or `sudo mkinitcpio -P` so early-loaded `nvidia` modules pick up the updated config), and rebooting:
 
 ```ini
 # Auto-enable everything supported per GPU (including P8 low-power mode):
