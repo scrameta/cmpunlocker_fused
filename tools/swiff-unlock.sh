@@ -67,8 +67,8 @@ cmd_status() {
     local -a gpus=()
     local gpu dev speed width driver
     echo "Module parameters (/sys/module/nvidia/parameters):"
-    for p in cmp_auto cmp_unlock_vram cmp_unlock_sm cmp_max_pcie_gen cmp_pcie_retrain cmp_bar1_gb cmp_p2p cmp_hwmon cmp_magicd_a100 cmp_p8_low_power cmp_p8_vbios cmp_hbm_governor cmp_p8_min_mhz cmp_hbm_idle_ms cmp_hbm_min_cycles cmp_bdf; do
-        printf "  %-18s = %s\n" "${p}" "$(read_modparam "${p}")"
+    for p in cmp_auto cmp_unlock_vram cmp_unlock_sm cmp_max_pcie_gen cmp_pcie_retrain cmp_bar1_gb cmp_p2p cmp_hwmon cmp_magicd_a100 cmp_p8_low_power cmp_p8_vbios cmp_hbm_governor cmp_p8_min_mhz cmp_hbm_idle_ms cmp_hbm_min_cycles cmp_hbm_idle_ndiv cmp_hbm_idle_pldiv cmp_hbm_idle_refresh cmp_hbm_stop_fb cmp_hbm_bdf cmp_hbm_exclude_bdf cmp_bdf; do
+        printf "  %-22s = %s\n" "${p}" "$(read_modparam "${p}")"
     done
     echo ""
     mapfile -t gpus < <(supported_gpus)

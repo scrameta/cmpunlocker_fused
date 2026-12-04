@@ -26,6 +26,12 @@ OPT_HBM_GOVERNOR=-1
 OPT_P8_MIN_MHZ=""
 OPT_HBM_IDLE_MS=""
 OPT_HBM_MIN_CYCLES=""
+OPT_HBM_IDLE_NDIV=""
+OPT_HBM_IDLE_PLDIV=""
+OPT_HBM_IDLE_REFRESH=""
+OPT_HBM_STOP_FB=-1
+OPT_HBM_BDF=""
+OPT_HBM_EXCLUDE_BDF=""
 for arg in "$@"; do
     case "${arg}" in
         --profile=8gb|--profile=8GB) PROFILE_OVERRIDE="8gb" ;;
@@ -62,6 +68,43 @@ for arg in "$@"; do
                 exit 1
             fi
             ;;
+        --hbm-idle-ndiv=*)
+            OPT_HBM_IDLE_NDIV="${arg#--hbm-idle-ndiv=}"
+            if [[ ! "${OPT_HBM_IDLE_NDIV}" =~ ^-?[0-9]+$ ]] ||
+               (( OPT_HBM_IDLE_NDIV < -1 || (OPT_HBM_IDLE_NDIV > 0 && OPT_HBM_IDLE_NDIV < 20) || OPT_HBM_IDLE_NDIV > 255 )); then
+                echo "Invalid --hbm-idle-ndiv value: ${OPT_HBM_IDLE_NDIV} (expected -1, 0, or 20..255)" >&2
+                exit 1
+            fi
+            ;;
+        --hbm-idle-pldiv=*)
+            OPT_HBM_IDLE_PLDIV="${arg#--hbm-idle-pldiv=}"
+            if [[ ! "${OPT_HBM_IDLE_PLDIV}" =~ ^[0-9]+$ ]] || (( OPT_HBM_IDLE_PLDIV < 1 || OPT_HBM_IDLE_PLDIV > 8 )); then
+                echo "Invalid --hbm-idle-pldiv value: ${OPT_HBM_IDLE_PLDIV} (expected 1..8)" >&2
+                exit 1
+            fi
+            ;;
+        --hbm-idle-refresh=*)
+            OPT_HBM_IDLE_REFRESH="${arg#--hbm-idle-refresh=}"
+            if [[ ! "${OPT_HBM_IDLE_REFRESH}" =~ ^[0-9]+$ ]] || (( OPT_HBM_IDLE_REFRESH > 512 )); then
+                echo "Invalid --hbm-idle-refresh value: ${OPT_HBM_IDLE_REFRESH} (expected 0..512)" >&2
+                exit 1
+            fi
+            ;;
+        --hbm-no-stop-fb) OPT_HBM_STOP_FB=0 ;;
+        --hbm-bdf=*)
+            OPT_HBM_BDF="${arg#--hbm-bdf=}"
+            if [[ ! "${OPT_HBM_BDF}" =~ ^[0-9a-fA-F:.,]+$ ]]; then
+                echo "Invalid --hbm-bdf value: ${OPT_HBM_BDF} (expected comma-separated PCI BDFs)" >&2
+                exit 1
+            fi
+            ;;
+        --hbm-exclude-bdf=*)
+            OPT_HBM_EXCLUDE_BDF="${arg#--hbm-exclude-bdf=}"
+            if [[ ! "${OPT_HBM_EXCLUDE_BDF}" =~ ^[0-9a-fA-F:.,]+$ ]]; then
+                echo "Invalid --hbm-exclude-bdf value: ${OPT_HBM_EXCLUDE_BDF} (expected comma-separated PCI BDFs)" >&2
+                exit 1
+            fi
+            ;;
         --swiff-service) CONFIGURE_SWIFF_SERVICE=1 ;;
         --no-swiff-service) CONFIGURE_SWIFF_SERVICE=0 ;;
         --no-iommu) CONFIGURE_IOMMU=0 ;;
@@ -74,6 +117,9 @@ Usage: sudo ./install.sh [--profile=8gb|10gb] [--auto] [--unlock-vram]
                         [--no-hwmon] [--force-p2p] [--p8-low-power]
                         [--no-p8-low-power] [--p8-vbios] [--no-hbm-governor]
                         [--p8-min-mhz=N] [--hbm-idle-ms=N] [--hbm-min-cycles=N]
+                        [--hbm-idle-ndiv=N] [--hbm-idle-pldiv=N]
+                        [--hbm-idle-refresh=N] [--hbm-no-stop-fb]
+                        [--hbm-bdf=LIST] [--hbm-exclude-bdf=LIST]
                         [--swiff-service] [--no-swiff-service] [--no-iommu]
                         [--no-gen2-service] [--no-passthrough]
 
@@ -103,10 +149,26 @@ Usage: sudo ./install.sh [--profile=8gb|10gb] [--auto] [--unlock-vram]
                   while keeping P8 VBIOS idle core clocks)
   --p8-min-mhz=N  Set cmp_p8_min_mhz=N (P8 idle core clock floor in MHz, default 135)
   --hbm-idle-ms=N Set cmp_hbm_idle_ms=N (quiet delay in ms before HBM drops to
-                  540 MHz idle profile; default 5000, min 100)
+                  idle profile; default 5000, min 100)
   --hbm-min-cycles=N
                   Set cmp_hbm_min_cycles=N (min non-FB-only PMU counter cycles
                   per 20ms poll to wake HBM; default 8192, 1=strict any non-zero)
+  --hbm-idle-ndiv=N
+                  Set cmp_hbm_idle_ndiv=N (idle HBM PLL NDIV: default 20=540MHz,
+                  40 w/ pldiv=2 for 1080MHz in-spec VCO->540MHz, 28=756MHz,
+                  30=810MHz, -1=keep busy clock/refresh-only, 0=pause idle)
+  --hbm-idle-pldiv=N
+                  Set cmp_hbm_idle_pldiv=N (idle HBM PLL PLDIV 1..8, default 1)
+  --hbm-idle-refresh=N
+                  Set cmp_hbm_idle_refresh=N (idle FBPA_REFRESH 0..512, default 48;
+                  0=keep factory busy_refresh untouched; smaller=more frequent)
+  --hbm-no-stop-fb
+                  Set cmp_hbm_stop_fb=0 (skip FB_STOP around HBM transitions)
+  --hbm-bdf=LIST  Set cmp_hbm_bdf=LIST (comma-separated PCI BDF allowlist for
+                  HBM governor only)
+  --hbm-exclude-bdf=LIST
+                  Set cmp_hbm_exclude_bdf=LIST (comma-separated PCI BDF blocklist
+                  to disable HBM governor on specific GPUs, e.g. 0000:03:00.0)
   --swiff-service Install cmp-swiff.service for automatic cold-boot SW-IFF rebind
   --no-swiff-service
                   Do not install cmp-swiff.service
@@ -344,6 +406,12 @@ CMP_MOD_OPTS=""
 [[ -n "${OPT_P8_MIN_MHZ}" ]] && CMP_MOD_OPTS+=" cmp_p8_min_mhz=${OPT_P8_MIN_MHZ}"
 [[ -n "${OPT_HBM_IDLE_MS}" ]] && CMP_MOD_OPTS+=" cmp_hbm_idle_ms=${OPT_HBM_IDLE_MS}"
 [[ -n "${OPT_HBM_MIN_CYCLES}" ]] && CMP_MOD_OPTS+=" cmp_hbm_min_cycles=${OPT_HBM_MIN_CYCLES}"
+[[ -n "${OPT_HBM_IDLE_NDIV}" ]] && CMP_MOD_OPTS+=" cmp_hbm_idle_ndiv=${OPT_HBM_IDLE_NDIV}"
+[[ -n "${OPT_HBM_IDLE_PLDIV}" ]] && CMP_MOD_OPTS+=" cmp_hbm_idle_pldiv=${OPT_HBM_IDLE_PLDIV}"
+[[ -n "${OPT_HBM_IDLE_REFRESH}" ]] && CMP_MOD_OPTS+=" cmp_hbm_idle_refresh=${OPT_HBM_IDLE_REFRESH}"
+(( OPT_HBM_STOP_FB == 0 )) && CMP_MOD_OPTS+=" cmp_hbm_stop_fb=0"
+[[ -n "${OPT_HBM_BDF}" ]] && CMP_MOD_OPTS+=" cmp_hbm_bdf=\"${OPT_HBM_BDF}\""
+[[ -n "${OPT_HBM_EXCLUDE_BDF}" ]] && CMP_MOD_OPTS+=" cmp_hbm_exclude_bdf=\"${OPT_HBM_EXCLUDE_BDF}\""
 
 cat > /etc/modprobe.d/cmp-pcie-gen2.conf <<EOF
 # CMP 170HX driver options (generated by cmpunlocker install.sh)
@@ -353,20 +421,26 @@ cat > /etc/modprobe.d/cmp-pcie-gen2.conf <<EOF
 # On motherboards where 'nvidia-smi topo -p2p r' reports CNS (chipset not supported),
 # append ';ForceP2P=0x11' inside NVreg_RegistryDwords (or pass --force-p2p to install.sh).
 # Fine-grained per-feature module options:
-#   cmp_unlock_vram=0|1     (80/96GB on glitched 8GB cards; 48GB on 12-FBP 10GB cards)
-#   cmp_unlock_sm=0|1|2     (1=SW-IFF+FLR full non-defective SMs on DSOV=0; 2=late TPC fallback)
-#   cmp_max_pcie_gen=2|3|4  (per-card fuse + host root-port gated)
-#   cmp_pcie_retrain=0|1    (1=automatic single-shot retrain on init)
-#   cmp_bar1_gb=0|64|128    (0=auto: 64GB for <=64GB VRAM, 128GB for >64GB VRAM)
-#   cmp_p2p=0|1             (1=native PCIe mailbox P2P unlock default; 0=disabled)
-#   cmp_hwmon=0|1           (1=Linux hwmon sensors temp1=max,temp2=core,temp3=hbm default; 0=disabled)
-#   cmp_p8_low_power=-1|0|1 (-1=follow cmp_auto; 0=off; 1=P8 VBIOS + HBM governor, ~40W -> ~23W idle)
-#   cmp_p8_vbios=-1|0|1     (P8 VBIOS override only; -1=follow cmp_p8_low_power)
-#   cmp_hbm_governor=-1|0|1 (HBM idle clock governor only; -1=follow cmp_p8_low_power, 0=disable stop_machine)
-#   cmp_p8_min_mhz=135      (P8 idle clock floor in MHz for GPC/XBAR/SYS/NVD/HOST)
-#   cmp_hbm_idle_ms=5000    (quiet delay in ms before HBM drops to 540 MHz idle; min 100)
-#   cmp_hbm_min_cycles=8192 (min non-FB-only PMU cycles per 20ms poll to wake HBM; 1=strict)
-#   cmp_bdf=0000:01:00.0    (optional comma-separated BDF filter for advanced options)
+#   cmp_unlock_vram=0|1      (80/96GB on glitched 8GB cards; 48GB on 12-FBP 10GB cards)
+#   cmp_unlock_sm=0|1|2      (1=SW-IFF+FLR full non-defective SMs on DSOV=0; 2=late TPC fallback)
+#   cmp_max_pcie_gen=2|3|4   (per-card fuse + host root-port gated)
+#   cmp_pcie_retrain=0|1     (1=automatic single-shot retrain on init)
+#   cmp_bar1_gb=0|64|128     (0=auto: 64GB for <=64GB VRAM, 128GB for >64GB VRAM)
+#   cmp_p2p=0|1              (1=native PCIe mailbox P2P unlock default; 0=disabled)
+#   cmp_hwmon=0|1            (1=Linux hwmon sensors temp1=max,temp2=core,temp3=hbm default; 0=disabled)
+#   cmp_p8_low_power=-1|0|1  (-1=follow cmp_auto; 0=off; 1=P8 VBIOS + HBM governor, ~40W -> ~23W idle)
+#   cmp_p8_vbios=-1|0|1      (P8 VBIOS override only; -1=follow cmp_p8_low_power)
+#   cmp_hbm_governor=-1|0|1  (HBM idle clock governor only; -1=follow cmp_p8_low_power, 0=disable stop_machine)
+#   cmp_p8_min_mhz=135       (P8 idle clock floor in MHz for GPC/XBAR/SYS/NVD/HOST)
+#   cmp_hbm_idle_ms=5000     (quiet delay in ms before HBM drops to idle; min 100)
+#   cmp_hbm_min_cycles=8192  (min non-FB-only PMU cycles per 20ms poll to wake HBM; 1=strict)
+#   cmp_hbm_idle_ndiv=20     (idle PLL NDIV: 20=540MHz, 40 w/ pldiv=2=540MHz@1080VCO, 28=756MHz, 30=810MHz, -1=keep clock, 0=pause)
+#   cmp_hbm_idle_pldiv=1     (idle PLL PLDIV 1..8; 2 with idle_ndiv=40 for in-spec 1080 MHz VCO -> 540 MHz)
+#   cmp_hbm_idle_refresh=48  (idle FBPA_REFRESH 0..512; 0=keep factory busy_refresh; smaller=more frequent)
+#   cmp_hbm_stop_fb=1        (1=assert FB_STOP around HBM transitions default; 0=PLL/refresh writes only)
+#   cmp_hbm_bdf=""           (optional comma-separated BDF allowlist for HBM governor only)
+#   cmp_hbm_exclude_bdf=""   (optional comma-separated BDF blocklist to exclude GPUs from HBM governor)
+#   cmp_bdf=0000:01:00.0     (optional comma-separated BDF filter for advanced options)
 options nvidia NVreg_RegistryDwords="${RM_REG_DWORDS}"${CMP_MOD_OPTS}
 EOF
 ok "Wrote /etc/modprobe.d/cmp-pcie-gen2.conf"

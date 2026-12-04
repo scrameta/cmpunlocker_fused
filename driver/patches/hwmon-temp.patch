@@ -1,7 +1,8 @@
 diff --git a/kernel-open/common/inc/nv.h b/kernel-open/common/inc/nv.h
+index 2731195..6408b9f 100644
 --- a/kernel-open/common/inc/nv.h
 +++ b/kernel-open/common/inc/nv.h
-@@ -785,6 +785,14 @@
+@@ -785,6 +785,14 @@ typedef struct
      const char *db_support;
  } nv_power_info_t;
  
@@ -16,7 +17,7 @@ diff --git a/kernel-open/common/inc/nv.h b/kernel-open/common/inc/nv.h
  typedef enum
  {
      NV_MEMORY_TYPE_SYSTEM,      /* Memory mapped for ROM, SBIOS and physical RAM. */
-@@ -1299,6 +1307,8 @@
+@@ -1299,6 +1307,8 @@ NV_STATUS  NV_API_CALL rm_ref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_d
  void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_dynamic_power_mode_t);
  NV_STATUS  NV_API_CALL rm_transition_dynamic_power(nvidia_stack_t *, nv_state_t *, NvBool, NvBool *);
  void       NV_API_CALL rm_get_power_info(nvidia_stack_t *, nv_state_t *, nv_power_info_t *);
@@ -26,6 +27,8 @@ diff --git a/kernel-open/common/inc/nv.h b/kernel-open/common/inc/nv.h
  void       NV_API_CALL rm_acpi_notify(nvidia_stack_t *, nv_state_t *, NvU32);
  void       NV_API_CALL rm_acpi_nvpcf_notify(nvidia_stack_t *);
 diff --git a/kernel-open/nvidia/nv-cmp-hwmon.h b/kernel-open/nvidia/nv-cmp-hwmon.h
+new file mode 100644
+index 0000000..4051436
 --- /dev/null
 +++ b/kernel-open/nvidia/nv-cmp-hwmon.h
 @@ -0,0 +1,484 @@
@@ -514,9 +517,10 @@ diff --git a/kernel-open/nvidia/nv-cmp-hwmon.h b/kernel-open/nvidia/nv-cmp-hwmon
 +
 +#endif /* NV_CMP_HWMON_H */
 diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
+index f1c01a7..d9d4e59 100644
 --- a/kernel-open/nvidia/nv-pci.c
 +++ b/kernel-open/nvidia/nv-pci.c
-@@ -71,6 +71,7 @@
+@@ -71,6 +71,7 @@ int cmp_hbm_governor = -1;
  int cmp_p8_min_mhz = 135;
  int cmp_hbm_idle_ms = 5000;
  int cmp_p2p = 1;
@@ -524,7 +528,7 @@ diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
  char *cmp_bdf = "";
  
  module_param(cmp_auto, int, 0444);
-@@ -112,6 +113,9 @@
+@@ -112,6 +113,9 @@ MODULE_PARM_DESC(cmp_hbm_idle_ms,
  module_param(cmp_p2p, int, 0444);
  MODULE_PARM_DESC(cmp_p2p,
      "CMP 170HX: native PCIe mailbox P2P unlock via P2P PLM + SYS decode trap 30 (1=enabled default, 0=disabled)");
@@ -534,7 +538,7 @@ diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
  module_param(cmp_bdf, charp, 0444);
  MODULE_PARM_DESC(cmp_bdf,
      "CMP 170HX: comma-separated PCI BDF filter for advanced unlocks, e.g. 0000:01:00.0 (empty=all CMP 170HX GPUs)");
-@@ -134,6 +138,7 @@
+@@ -134,6 +138,7 @@ int cmp170hx_want_hbm_governor(unsigned int domain, unsigned int bus,
  int cmp170hx_get_p8_min_mhz(void);
  unsigned int cmp170hx_get_hbm_idle_ms(void);
  int cmp170hx_want_p2p(void);
@@ -542,7 +546,7 @@ diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
  
  int cmp170hx_bdf_matches(unsigned int domain, unsigned int bus,
                           unsigned int dev, unsigned int fn)
-@@ -273,7 +278,13 @@
+@@ -273,7 +278,13 @@ int cmp170hx_want_p2p(void)
      return (cmp_p2p != 0) ? 1 : 0;
  }
  
@@ -556,7 +560,7 @@ diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
  
  #define CMP_FUSE_MAP_SIZE              0x00830000U
  #define CMP_PMC_BOOT_0                 0x00000000U
-@@ -3546,6 +3557,7 @@
+@@ -3546,6 +3557,7 @@ nv_pci_probe_body
      nvidia_modeset_probe(nvl);
  
      cmp_hbm_worker_start(pci_dev);
@@ -564,7 +568,7 @@ diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
  
      /*
       * Dynamic power management should be enabled as the last step.
-@@ -3703,6 +3715,7 @@
+@@ -3703,6 +3715,7 @@ static void nv_pci_remove_helper(struct pci_dev *pci_dev, bool block_if_gpu_in_u
          return;
      }
  
@@ -573,9 +577,10 @@ diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
  
      nv = NV_STATE_PTR(nvl);
 diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
+index a1bf7bd..2dfe930 100644
 --- a/kernel-open/nvidia/nv.c
 +++ b/kernel-open/nvidia/nv.c
-@@ -676,6 +676,8 @@
+@@ -676,6 +676,8 @@ nv_drivers_exit(void)
      nv_pci_unregister_driver();
  }
  
@@ -584,7 +589,7 @@ diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
  static int __init
  nv_drivers_init(void)
  {
-@@ -689,6 +691,8 @@
+@@ -689,6 +691,8 @@ nv_drivers_init(void)
          goto exit;
      }
  
@@ -594,9 +599,10 @@ diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
      rc = nv_platform_register_driver();
      if (rc < 0)
 diff --git a/src/nvidia/arch/nvalloc/unix/include/nv.h b/src/nvidia/arch/nvalloc/unix/include/nv.h
+index ba72129..6fd64bd 100644
 --- a/src/nvidia/arch/nvalloc/unix/include/nv.h
 +++ b/src/nvidia/arch/nvalloc/unix/include/nv.h
-@@ -785,6 +785,14 @@
+@@ -785,6 +785,14 @@ typedef struct
      const char *db_support;
  } nv_power_info_t;
  
@@ -611,7 +617,7 @@ diff --git a/src/nvidia/arch/nvalloc/unix/include/nv.h b/src/nvidia/arch/nvalloc
  typedef enum
  {
      NV_MEMORY_TYPE_SYSTEM,      /* Memory mapped for ROM, SBIOS and physical RAM. */
-@@ -1297,6 +1305,8 @@
+@@ -1297,6 +1305,8 @@ NV_STATUS  NV_API_CALL rm_ref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_d
  void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_dynamic_power_mode_t);
  NV_STATUS  NV_API_CALL rm_transition_dynamic_power(nvidia_stack_t *, nv_state_t *, NvBool, NvBool *);
  void       NV_API_CALL rm_get_power_info(nvidia_stack_t *, nv_state_t *, nv_power_info_t *);
@@ -621,18 +627,20 @@ diff --git a/src/nvidia/arch/nvalloc/unix/include/nv.h b/src/nvidia/arch/nvalloc
  void       NV_API_CALL rm_acpi_notify(nvidia_stack_t *, nv_state_t *, NvU32);
  void       NV_API_CALL rm_acpi_nvpcf_notify(nvidia_stack_t *);
 diff --git a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
+index 8bf8a34..5cd481e 100644
 --- a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
 +++ b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
-@@ -92,6 +92,8 @@
+@@ -92,6 +92,9 @@
  #include <ctrl/ctrl0080/ctrl0080gpu.h>
  #include <ctrl/ctrl2080/ctrl2080unix.h>
  #include <gpu/timer/objtmr.h>
 +#include <class/cl00de.h>
 +#include <ctrl/ctrl2080/ctrl2080thermal.h>
++#include <gpu/gsp/kernel_gsp.h>
  
  
  // mask holding dynamic power supported GPUs
-@@ -3270,3 +3272,308 @@
+@@ -3270,3 +3273,327 @@ void NV_API_CALL rm_get_power_info(
      powerInfo->db_support = pDbStatus;
  }
  
@@ -817,6 +825,29 @@ diff --git a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c b/src/nvidia/arch/
 +    portMemFree(pParams);
 +}
 +
++static NvBool
++_cmpGpuSafeForHwmon(OBJGPU *pGpu)
++{
++    KernelGsp *pKernelGsp;
++
++    if (!FULL_GPU_SANITY_CHECK(pGpu) ||
++        API_GPU_IN_RESET_SANITY_CHECK(pGpu) ||
++        pGpu->getProperty(pGpu, PDB_PROP_GPU_PREPARING_FULLCHIP_RESET) ||
++        pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST) ||
++        !pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_CONNECTED) ||
++        pGpu->getProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERED) ||
++        pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
++    {
++        return NV_FALSE;
++    }
++
++    pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
++    if ((pKernelGsp != NULL) && pKernelGsp->bFatalError)
++        return NV_FALSE;
++
++    return NV_TRUE;
++}
++
 +void NV_API_CALL rm_get_gpu_temp_info(
 +    nvidia_stack_t *sp,
 +    nv_state_t     *pNv,
@@ -845,9 +876,7 @@ diff --git a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c b/src/nvidia/arch/
 +                                   GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DYN_POWER,
 +                                   &gpuMask) == NV_OK))
 +        {
-+            if (FULL_GPU_SANITY_CHECK(pGpu) &&
-+                !pGpu->getProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERED) &&
-+                !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
++            if (_cmpGpuSafeForHwmon(pGpu))
 +            {
 +                NV00DE_SHARED_DATA *pShared =
 +                    (NV00DE_SHARED_DATA *)pGpu->userSharedData.pMapBuffer;
@@ -919,9 +948,7 @@ diff --git a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c b/src/nvidia/arch/
 +                                   GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DYN_POWER,
 +                                   &gpuMask) == NV_OK))
 +        {
-+            if (FULL_GPU_SANITY_CHECK(pGpu) &&
-+                !pGpu->getProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERED) &&
-+                !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
++            if (_cmpGpuSafeForHwmon(pGpu))
 +            {
 +                gpuRusdDisableHwmonThermalPoll(pGpu);
 +            }
@@ -942,6 +969,7 @@ diff --git a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c b/src/nvidia/arch/
 +
 +
 diff --git a/src/nvidia/exports_link_command.txt b/src/nvidia/exports_link_command.txt
+index 1c434b9..bf0f986 100644
 --- a/src/nvidia/exports_link_command.txt
 +++ b/src/nvidia/exports_link_command.txt
 @@ -209,6 +209,8 @@
@@ -954,9 +982,10 @@ diff --git a/src/nvidia/exports_link_command.txt b/src/nvidia/exports_link_comma
  --undefined=rm_is_altstack_in_use
  --undefined=rm_acpi_nvpcf_notify
 diff --git a/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c b/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c
+index 431e969..f878811 100644
 --- a/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c
 +++ b/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c
-@@ -47,6 +47,7 @@
+@@ -47,6 +47,7 @@ static NV_STATUS _gpushareddataSendDataPollRpc(OBJGPU *pGpu, NvU64 polledDataMas
  static inline void _gpushareddataUpdateSeqOpen(PORT_ATOMIC NvU64 *pSeq);
  static inline void _gpushareddataUpdateSeqClose(PORT_ATOMIC NvU64 *pSeq);
  static NV_STATUS _handlePollMaskHelper(OBJGPU *, NvBool, NvBool);
@@ -964,7 +993,7 @@ diff --git a/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c b/src/nvidia/src/k
  
  //
  // A subtle difference between vGPU and MODS/CC is that we create RUSD memory for vGPU
-@@ -451,6 +452,9 @@
+@@ -451,6 +452,9 @@ gpuDestroyRusdMemory_IMPL
  {
      GpuSharedDataMap *pData = &pGpu->userSharedData;
  
@@ -974,7 +1003,7 @@ diff --git a/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c b/src/nvidia/src/k
      if (pData->pMemDesc == NULL)
          return;
  
-@@ -635,6 +639,12 @@
+@@ -635,6 +639,12 @@ _handlePollMaskHelper
  
      polledDataMask |= permanentPolledDataMask;
  
@@ -987,7 +1016,7 @@ diff --git a/src/nvidia/src/kernel/gpu/gpu_user_shared_data.c b/src/nvidia/src/k
      //
      // If this is not a polling interval request, the calculated polling
      // interval should be the same as the global polling interval.
-@@ -652,6 +662,68 @@
+@@ -652,6 +662,68 @@ _handlePollMaskHelper
      return status;
  }
  

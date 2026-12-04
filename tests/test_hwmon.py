@@ -48,6 +48,9 @@ def test_hwmon_patch_defaults_and_invariants():
     assert "PDB_PROP_GPU_GCOFF_STATE_ENTERED" in text
     assert "PDB_PROP_GPU_IN_PM_CODEPATH" in text
     assert "FULL_GPU_SANITY_CHECK(pGpu)" in text
+    assert "API_GPU_IN_RESET_SANITY_CHECK(pGpu)" in text
+    assert "pKernelGsp->bFatalError" in text
+    assert "_cmpGpuSafeForHwmon(pGpu)" in text
     assert "NV00DE_RUSD_POLL_THERMAL" in text
     assert "gpuRusdEnableHwmonThermalPoll" in text
     assert "gpuRusdDisableHwmonThermalPoll" in text
