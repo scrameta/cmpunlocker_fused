@@ -52,6 +52,14 @@ def test_p8_low_power_conservative_defaults():
     assert "+module_param(cmp_hbm_vram_threshold_mib, int, 0644);" in text
     assert "+static int cmp_hbm_loaded_mode = (int)CMP_HBM_LOADED_BUSY;" in text
     assert "rm_get_gpu_vram_used_mib" in text
+    assert "NV_FLAG_INITIALIZED" in text
+    # Upstream OGKM os_cond_acquire_rwlock_write() in os-interface.c inverts
+    # Linux down_write_trylock()'s return value (returning NV_ERR_TIMEOUT_RETRY
+    # when the lock WAS acquired), permanently leaking g_RmApiLock. Never use
+    # *_COND_ACQUIRE with rmapiLockAcquire().
+    assert "API_LOCK_FLAGS_COND_ACQUIRE" not in text
+    assert "RMAPI_LOCK_FLAGS_COND_ACQUIRE" not in text
+    assert "rmapiLockAcquire(API_LOCK_FLAGS_NONE" in text
     assert "+module_param(cmp_hbm_bdf, charp, 0444);" in text
     assert "+module_param(cmp_hbm_exclude_bdf, charp, 0444);" in text
     assert "CMP_HBM_FB_CLEAR_POLLS" in text

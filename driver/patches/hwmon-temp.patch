@@ -640,7 +640,7 @@ index 68d9667..23823b0 100644
  
  
  // mask holding dynamic power supported GPUs
-@@ -3337,4 +3340,325 @@ NvBool NV_API_CALL rm_get_gpu_vram_used_mib(
+@@ -3341,4 +3344,325 @@ NvBool NV_API_CALL rm_get_gpu_vram_used_mib(
      return ok;
  }
  

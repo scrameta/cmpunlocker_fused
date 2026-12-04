@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..a1202ac
 --- /dev/null
 +++ b/kernel-open/nvidia/nv-cmp-hbm.h
-@@ -0,0 +1,1498 @@
+@@ -0,0 +1,1499 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-only
 + *
@@ -1104,14 +1104,15 @@ index 0000000..a1202ac
 +    if (loaded_mode == CMP_HBM_LOADED_FULL)
 +        return false;
 +
-+    if (!worker->vram_valid || now < worker->vram_sampled_ns ||
++    if (worker->vram_sampled_ns == 0ULL || now < worker->vram_sampled_ns ||
 +        (now - worker->vram_sampled_ns) >= CMP_HBM_VRAM_POLL_NS)
 +    {
 +        nv_state_t *nv = (worker->nvl != NULL) ? NV_STATE_PTR(worker->nvl) : NULL;
 +        NvU32 used_mib = 0U;
 +        NvBool ok = NV_FALSE;
 +
-+        if (nv != NULL && !nv->removed)
++        if (nv != NULL && !nv->removed &&
++            (READ_ONCE(nv->flags) & NV_FLAG_INITIALIZED) != 0U)
 +        {
 +            nvidia_stack_t *sp = NULL;
 +
@@ -1676,7 +1677,7 @@ index 8bf8a34..68d9667 100644
  #include <gpu/kern_gpu_power.h>
  #include <gpu_mgr/gpu_mgr.h>
  #include <core/locks.h>
-@@ -3270,3 +3272,70 @@ void NV_API_CALL rm_get_power_info(
+@@ -3270,3 +3272,73 @@ void NV_API_CALL rm_get_power_info(
      powerInfo->db_support = pDbStatus;
  }
  
@@ -1698,16 +1699,19 @@ index 8bf8a34..68d9667 100644
 +    NV_ENTER_RM_RUNTIME(sp, fp);
 +    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
 +
-+    if (rmapiLockAcquire(API_LOCK_FLAGS_COND_ACQUIRE, RM_LOCK_MODULES_DYN_POWER) == NV_OK)
++    if (rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DYN_POWER) == NV_OK)
 +    {
 +        OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(pNv);
 +
 +        if ((pGpu != NULL) &&
 +            (rmGpuGroupLockAcquire(pGpu->gpuInstance, GPU_LOCK_GRP_SUBDEVICE,
-+                                   GPU_LOCK_FLAGS_COND_ACQUIRE, RM_LOCK_MODULES_DYN_POWER,
++                                   GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DYN_POWER,
 +                                   &gpuMask) == NV_OK))
 +        {
 +            if (FULL_GPU_SANITY_CHECK(pGpu) &&
++                !API_GPU_IN_RESET_SANITY_CHECK(pGpu) &&
++                !pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST) &&
++                pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_CONNECTED) &&
 +                !pGpu->getProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERED) &&
 +                !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
 +            {
