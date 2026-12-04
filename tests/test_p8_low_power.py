@@ -44,6 +44,26 @@ def test_p8_low_power_conservative_defaults():
     assert "+int cmp_hbm_idle_ms = 5000;" in text
     assert "+#define CMP_HBM_DEFAULT_MIN_CYCLES 8192U" in text
     assert "+module_param(cmp_hbm_min_cycles, int, 0644);" in text
+    assert "+module_param(cmp_hbm_idle_ndiv, int, 0644);" in text
+    assert "+module_param(cmp_hbm_idle_pldiv, int, 0644);" in text
+    assert "+module_param(cmp_hbm_idle_refresh, int, 0644);" in text
+    assert "+module_param(cmp_hbm_stop_fb, int, 0644);" in text
+    assert "+module_param(cmp_hbm_loaded_mode, int, 0644);" in text
+    assert "+module_param(cmp_hbm_vram_threshold_mib, int, 0644);" in text
+    assert "+static int cmp_hbm_loaded_mode = (int)CMP_HBM_LOADED_BUSY;" in text
+    assert "rm_get_gpu_vram_used_mib" in text
+    assert "NV_FLAG_INITIALIZED" in text
+    # Upstream OGKM os_cond_acquire_rwlock_write() in os-interface.c inverts
+    # Linux down_write_trylock()'s return value (returning NV_ERR_TIMEOUT_RETRY
+    # when the lock WAS acquired), permanently leaking g_RmApiLock. Never use
+    # *_COND_ACQUIRE with rmapiLockAcquire().
+    assert "API_LOCK_FLAGS_COND_ACQUIRE" not in text
+    assert "RMAPI_LOCK_FLAGS_COND_ACQUIRE" not in text
+    assert "rmapiLockAcquire(API_LOCK_FLAGS_NONE" in text
+    assert "+module_param(cmp_hbm_bdf, charp, 0444);" in text
+    assert "+module_param(cmp_hbm_exclude_bdf, charp, 0444);" in text
+    assert "CMP_HBM_FB_CLEAR_POLLS" in text
+    assert "CMP_HBM_HARD_FAIL_LIMIT" in text
     assert "stop_machine(cmp_hbm_switch_profile" in text
 
 
@@ -286,9 +306,14 @@ struct sim_card {
     u32 gfw_boot, gsp_status;
     u32 request, ack, count, fb_count;
     u32 counter_ctrl;
+    u32 expected_idle_coeff;
     bool split_counters; /* true: 615.xx layout (slot 0 GR+CE, slot 1 pure FB) */
+    bool allow_no_fb_stop;
+    bool check_refresh_order;
     unsigned int lock_reads, lock_wait;
+    unsigned int clear_delay_reads, clear_wait;
     unsigned int stop_machine_calls, clock_writes, sw_refreshes;
+    unsigned int refresh_writes, bypass_writes;
     bool cpus_held;
     bool saw_refresh_before_raise, saw_refresh_after_lower;
     bool force_lock_timeout;
@@ -310,6 +335,8 @@ static void reset_card(u32 active_mask) {
     card.gfw_boot = 0x3ffU;
     card.gsp_status = 0x33U;
     card.counter_ctrl = 2U;
+    card.expected_idle_coeff = IDLE_COEFF;
+    card.check_refresh_order = true;
     for (unsigned int i = 0; i < 24U; i++) {
         card.refresh[i] = BUSY_REFRESH;
         card.coeff[i] = BUSY_COEFF;
@@ -342,7 +369,12 @@ static u32 readl(const void *addr) {
     switch (reg) {
     case CMP_HBM_GFW_BOOT:         return card.gfw_boot;
     case CMP_HBM_GSP_RISCV_STATUS: return card.gsp_status;
-    case CMP_HBM_FB_STOP_OUTPUT:   return 0x3ffffc00U | card.request;
+    case CMP_HBM_FB_STOP_OUTPUT:
+        if (card.clear_wait > 0U) {
+            card.clear_wait--;
+            return 0x3ffffc00U | CMP_HBM_FB_STOP;
+        }
+        return 0x3ffffc00U | card.request;
     case CMP_HBM_FB_STOP_INPUT:    return 0x00501400U | card.ack;
     case 0x0010be40U:              return card.split_counters ? 0x00380001U : 0x00380081U;
     case 0x0010be80U:              return 0x00700000U;
@@ -365,16 +397,20 @@ static void writel(u32 value, void *addr) {
         u32 off = reg % CMP_HBM_FBPA_STRIDE;
         if (fbpa_present(idx) && off == CMP_HBM_REFRESH) {
             assert(card.cpus_held);
-            assert(card.ack == CMP_HBM_FB_STOP);
-            u32 target = (value & CMP_HBM_REFRESH_MASK) >> 3;
-            if (target == CMP_HBM_IDLE_REFRESH) {
-                /* Lengthen refresh AFTER clock lowered. */
-                assert(card.coeff[idx] == IDLE_COEFF);
-                card.saw_refresh_after_lower = true;
-            } else {
-                /* Shorten refresh BEFORE clock raised. */
-                assert(card.coeff[idx] == IDLE_COEFF);
-                card.saw_refresh_before_raise = true;
+            if (!card.allow_no_fb_stop)
+                assert(card.ack == CMP_HBM_FB_STOP);
+            card.refresh_writes++;
+            if (card.check_refresh_order) {
+                u32 target = (value & CMP_HBM_REFRESH_MASK) >> 3;
+                if (target == CMP_HBM_IDLE_REFRESH) {
+                    /* Lengthen refresh AFTER clock lowered. */
+                    assert(card.coeff[idx] == card.expected_idle_coeff);
+                    card.saw_refresh_after_lower = true;
+                } else {
+                    /* Shorten refresh BEFORE clock raised. */
+                    assert(card.coeff[idx] == card.expected_idle_coeff);
+                    card.saw_refresh_before_raise = true;
+                }
             }
             card.refresh[idx] = value;
         } else if (fbpa_present(idx) && off == CMP_HBM_SOFTWARE_REF) {
@@ -393,15 +429,19 @@ static void writel(u32 value, void *addr) {
         assert(card.cpus_held);
         card.request &= ~(value & CMP_HBM_FB_STOP);
         card.ack = card.request;
+        card.clear_wait = card.clear_delay_reads;
         break;
     case CMP_HBM_PLL_CFG_MC2:
         assert(card.cpus_held);
-        assert(card.ack == CMP_HBM_FB_STOP);
+        if (!card.allow_no_fb_stop)
+            assert(card.ack == CMP_HBM_FB_STOP);
+        card.bypass_writes++;
         card.cfg = value;
         break;
     case CMP_HBM_PLL_COEFF_MC2:
         assert(card.cpus_held);
-        assert(card.ack == CMP_HBM_FB_STOP);
+        if (!card.allow_no_fb_stop)
+            assert(card.ack == CMP_HBM_FB_STOP);
         card.clock_writes++;
         card.lock_wait = card.lock_reads;
         for (unsigned int i = 0; i < 24U; i++)
@@ -552,12 +592,150 @@ static void test_housekeeping_threshold(void) {
     assert(hbm.active_counters == (1U << 0));
 }
 
+static void test_tuning_and_live_policy(void) {
+    struct cmp_hbm hbm;
+    u64 t = 1000ULL * MS;
+    bool changed = false;
+
+    /* 1. 40GB-like 1215 MHz card (coeff=0x12d01, ndiv=45, pldiv=1) + delayed FB clear (PR #375). */
+    reset_card(0x00c3ffffU);
+    for (unsigned int i = 0; i < 24U; i++)
+        card.coeff[i] = 0x00012d01U; /* 1215 MHz */
+    card.clear_delay_reads = 5U;     /* FB_STOP_OUTPUT takes 5 reads to clear */
+    card.check_refresh_order = false;
+    cmp_hbm_init(&hbm, 100U);
+    assert(cmp_hbm_poll(&hbm, fake_bar, t) == 0);
+    assert(hbm.busy_coeff == 0x00012d01U);
+
+    /* Clock bounds validation on 1215 MHz card. */
+    hbm.policy.ndiv = 40U; hbm.policy.pldiv = 2U; /* 1080 MHz VCO / 2 = 540 MHz */
+    assert(cmp_hbm_clock_supported(&hbm));
+    hbm.policy.ndiv = 30U; hbm.policy.pldiv = 1U; /* 810 MHz VCO */
+    assert(cmp_hbm_clock_supported(&hbm));
+    hbm.policy.ndiv = 28U; hbm.policy.pldiv = 1U; /* 756 MHz (PR #375) */
+    assert(cmp_hbm_clock_supported(&hbm));
+    hbm.policy.ndiv = 50U; hbm.policy.pldiv = 1U; /* > 1215 MHz busy */
+    assert(!cmp_hbm_clock_supported(&hbm));
+    hbm.policy.ndiv = 30U; hbm.policy.pldiv = 2U; /* 405 MHz < 540 MHz floor */
+    assert(!cmp_hbm_clock_supported(&hbm));
+    hbm.policy.ndiv = 64U; hbm.policy.pldiv = 2U; /* 1728 MHz VCO > 1620 MHz max */
+    assert(!cmp_hbm_clock_supported(&hbm));
+
+    /* Restore default policy and enter idle at 540 MHz (ndiv=20, pldiv=1). */
+    hbm.policy.ndiv = CMP_HBM_IDLE_NDIV;
+    hbm.policy.pldiv = CMP_HBM_IDLE_PLDIV;
+    for (unsigned int i = 0; i < 5U; i++) {
+        t += 20ULL * MS;
+        assert(cmp_hbm_poll(&hbm, fake_bar, t) == 0);
+    }
+    assert(hbm.idle);
+    assert(card.coeff[0] == 0x00011401U);
+
+    /* 2. Live policy switch while idle: ndiv=40, pldiv=2 (in-spec 1080 MHz VCO -> 540 MHz), refresh=0 (keep busy). */
+    t += 20ULL * MS;
+    assert(cmp_hbm_apply_policy(&hbm, fake_bar, t, false, false, 40U, 2U, 0U, 8192U, true, &changed) == 0);
+    assert(changed);
+    assert(!hbm.idle); /* Restored to busy first using old idle_coeff! */
+    assert(card.coeff[0] == 0x00012d01U);
+    assert(((card.refresh[0] & CMP_HBM_REFRESH_MASK) >> 3) == 6U);
+
+    unsigned int prev_ref_writes = card.refresh_writes;
+    unsigned int prev_bypass = card.bypass_writes;
+    for (unsigned int i = 0; i < 5U; i++) {
+        t += 20ULL * MS;
+        assert(cmp_hbm_poll(&hbm, fake_bar, t) == 0);
+    }
+    assert(hbm.idle);
+    assert(card.coeff[0] == 0x00022801U);         /* ndiv=40 (0x28), pldiv=2 */
+    assert(card.bypass_writes > prev_bypass);     /* pldiv 1->2 exercised bypass path */
+    assert(card.refresh_writes == prev_ref_writes); /* refresh=0 left FBPA_REFRESH untouched */
+
+    /* 3. Live policy switch to keep_clock=true (ndiv=-1), refresh=24 -> zero PLL writes! */
+    t += 20ULL * MS;
+    assert(cmp_hbm_apply_policy(&hbm, fake_bar, t, false, true, 20U, 1U, 24U, 8192U, true, &changed) == 0);
+    assert(changed && !hbm.idle);
+    unsigned int prev_clock_writes = card.clock_writes;
+    for (unsigned int i = 0; i < 5U; i++) {
+        t += 20ULL * MS;
+        assert(cmp_hbm_poll(&hbm, fake_bar, t) == 0);
+    }
+    assert(hbm.idle);
+    assert(card.clock_writes == prev_clock_writes); /* Refresh-only: no PLL touch */
+    assert(((card.refresh[0] & CMP_HBM_REFRESH_MASK) >> 3) == 24U);
+
+    /* 4. Live pause via idle_disabled=true (ndiv=0) restores busy and stays busy. */
+    t += 20ULL * MS;
+    assert(cmp_hbm_apply_policy(&hbm, fake_bar, t, true, false, 20U, 1U, 48U, 8192U, true, &changed) == 0);
+    assert(changed && !hbm.idle);
+    for (unsigned int i = 0; i < 10U; i++) {
+        t += 20ULL * MS;
+        assert(cmp_hbm_poll(&hbm, fake_bar, t) == 0);
+        assert(!hbm.idle);
+    }
+
+    /* 5. stop_fb=false (PR #375) transitions without FB_STOP, and refresh=3 (< busy 6) tightens refresh. */
+    card.allow_no_fb_stop = true;
+    t += 20ULL * MS;
+    assert(cmp_hbm_apply_policy(&hbm, fake_bar, t, false, false, 30U, 1U, 3U, 8192U, false, &changed) == 0);
+    assert(changed);
+    unsigned int prev_sw_ref = card.sw_refreshes;
+    for (unsigned int i = 0; i < 5U; i++) {
+        t += 20ULL * MS;
+        assert(cmp_hbm_poll(&hbm, fake_bar, t) == 0);
+    }
+    assert(hbm.idle && !hbm.fb_stopped);
+    assert(card.sw_refreshes == prev_sw_ref); /* FB_STOP not used */
+    assert(card.coeff[0] == 0x00011e01U);     /* ndiv=30 (810 MHz) */
+    assert(((card.refresh[0] & CMP_HBM_REFRESH_MASK) >> 3) == 3U);
+    assert(cmp_hbm_restore(&hbm, fake_bar) == 0);
+    assert(!hbm.idle && card.coeff[0] == 0x00012d01U);
+    assert(((card.refresh[0] & CMP_HBM_REFRESH_MASK) >> 3) == 6U);
+
+    /* 6. Per-BDF matcher (full, short, case-insensitive, multi-entry). */
+    assert(!cmp_hbm_bdf_list_contains("", 0, 3, 0, 0));
+    assert(cmp_hbm_bdf_list_contains("0000:03:00.0", 0, 3, 0, 0));
+    assert(cmp_hbm_bdf_list_contains("03:00.0", 0, 3, 0, 0));
+    assert(cmp_hbm_bdf_list_contains("0000:01:00.0, 0000:0A:00.0", 0, 0x0a, 0, 0));
+    assert(!cmp_hbm_bdf_list_contains("0000:01:00.0", 0, 3, 0, 0));
+
+    /* 7. VRAM-loaded gating policy (P8 empty vs P0 loaded). */
+    {
+        bool dis, kc;
+
+        /* Empty VRAM (P8): full idle allowed regardless of loaded_mode. */
+        dis = false; kc = false;
+        cmp_hbm_resolve_loaded_policy(CMP_HBM_LOADED_BUSY, false, &dis, &kc);
+        assert(!dis && !kc);
+
+        /* Loaded VRAM + mode=2 (busy/default): disables idle completely. */
+        dis = false; kc = false;
+        cmp_hbm_resolve_loaded_policy(CMP_HBM_LOADED_BUSY, true, &dis, &kc);
+        assert(dis && !kc);
+
+        /* Loaded VRAM + mode=1 (refresh-only): forces keep_clock without disabling idle. */
+        dis = false; kc = false;
+        cmp_hbm_resolve_loaded_policy(CMP_HBM_LOADED_REFRESH, true, &dis, &kc);
+        assert(!dis && kc);
+
+        /* Loaded VRAM + mode=1 when user explicitly paused (ndiv=0): stays disabled. */
+        dis = true; kc = false;
+        cmp_hbm_resolve_loaded_policy(CMP_HBM_LOADED_REFRESH, true, &dis, &kc);
+        assert(dis && !kc);
+
+        /* Loaded VRAM + mode=0 (full): leaves full clock scaling enabled. */
+        dis = false; kc = false;
+        cmp_hbm_resolve_loaded_policy(CMP_HBM_LOADED_FULL, true, &dis, &kc);
+        assert(!dis && !kc);
+    }
+}
+
 int main(void) {
     /* 8-FBP (16 FBPA), 10-FBP (20 FBPA), and 12-FBP (24 FBPA) CMP 170HX layouts. */
     test_topology(0x0000ffffU, 16U);
     test_topology(0x003fcfffU, 20U);
     test_topology(0x00ffffffU, 24U);
     test_housekeeping_threshold();
+    test_tuning_and_live_policy();
 
     /* PLL lock timeout rolls back cleanly and resumes FB. */
     struct cmp_hbm hbm;
@@ -605,22 +783,30 @@ def test_install_sh_p8_cli_flags():
     for flag in (
         "--p8-low-power", "--no-p8-low-power", "--p8-vbios",
         "--no-hbm-governor", "--p8-min-mhz=N", "--hbm-idle-ms=N",
-        "--hbm-min-cycles=N",
+        "--hbm-min-cycles=N", "--hbm-idle-ndiv=N", "--hbm-idle-pldiv=N",
+        "--hbm-idle-refresh=N", "--hbm-no-stop-fb", "--hbm-loaded-mode=N",
+        "--hbm-vram-threshold-mib=N", "--hbm-bdf=LIST",
+        "--hbm-exclude-bdf=LIST",
     ):
         assert flag in r.stdout
 
-    bad_mhz = subprocess.run(
-        ["bash", str(repo.ROOT / "install.sh"), "--p8-min-mhz=0"],
-        capture_output=True, text=True,
-    )
-    assert bad_mhz.returncode != 0
-    bad_idle = subprocess.run(
-        ["bash", str(repo.ROOT / "install.sh"), "--hbm-idle-ms=50"],
-        capture_output=True, text=True,
-    )
-    assert bad_idle.returncode != 0
-    bad_cycles = subprocess.run(
-        ["bash", str(repo.ROOT / "install.sh"), "--hbm-min-cycles=0"],
-        capture_output=True, text=True,
-    )
-    assert bad_cycles.returncode != 0
+    for bad_arg in (
+        "--p8-min-mhz=0",
+        "--hbm-idle-ms=50",
+        "--hbm-min-cycles=0",
+        "--hbm-idle-ndiv=10",
+        "--hbm-idle-ndiv=300",
+        "--hbm-idle-pldiv=0",
+        "--hbm-idle-pldiv=9",
+        "--hbm-idle-refresh=600",
+        "--hbm-loaded-mode=3",
+        "--hbm-loaded-mode=-1",
+        "--hbm-vram-threshold-mib=-5",
+        "--hbm-bdf=bad;bdf",
+        "--hbm-exclude-bdf=bad bdf",
+    ):
+        res = subprocess.run(
+            ["bash", str(repo.ROOT / "install.sh"), bad_arg],
+            capture_output=True, text=True,
+        )
+        assert res.returncode != 0, f"{bad_arg} should have been rejected"

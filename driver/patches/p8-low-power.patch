@@ -1,9 +1,21 @@
+diff --git a/kernel-open/common/inc/nv.h b/kernel-open/common/inc/nv.h
+index 2731195..74e5ec1 100644
+--- a/kernel-open/common/inc/nv.h
++++ b/kernel-open/common/inc/nv.h
+@@ -1299,6 +1299,7 @@ NV_STATUS  NV_API_CALL rm_ref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_d
+ void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_dynamic_power_mode_t);
+ NV_STATUS  NV_API_CALL rm_transition_dynamic_power(nvidia_stack_t *, nv_state_t *, NvBool, NvBool *);
+ void       NV_API_CALL rm_get_power_info(nvidia_stack_t *, nv_state_t *, nv_power_info_t *);
++NvBool     NV_API_CALL rm_get_gpu_vram_used_mib(nvidia_stack_t *, nv_state_t *, NvU32 *);
+ 
+ void       NV_API_CALL rm_acpi_notify(nvidia_stack_t *, nv_state_t *, NvU32);
+ void       NV_API_CALL rm_acpi_nvpcf_notify(nvidia_stack_t *);
 diff --git a/kernel-open/nvidia/nv-cmp-hbm.h b/kernel-open/nvidia/nv-cmp-hbm.h
 new file mode 100644
-index 0000000..f307c44
+index 0000000..a1202ac
 --- /dev/null
 +++ b/kernel-open/nvidia/nv-cmp-hbm.h
-@@ -0,0 +1,1015 @@
+@@ -0,0 +1,1499 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-only
 + *
@@ -21,6 +33,7 @@ index 0000000..f307c44
 +#include <linux/delay.h>
 +#include <linux/errno.h>
 +#include <linux/io.h>
++#include <linux/kernel.h>
 +#include <linux/ktime.h>
 +#include <linux/limits.h>
 +#include <linux/list.h>
@@ -39,9 +52,24 @@ index 0000000..f307c44
 +#define CMP_HBM_RETRY_MS           1000U
 +#define CMP_HBM_DEFAULT_IDLE_MS    5000U
 +#define CMP_HBM_DEFAULT_MIN_CYCLES 8192U
++#define CMP_HBM_PLL_REF_MHZ        27U
++#define CMP_HBM_PLL_VCO_MIN_MHZ    800U
++#define CMP_HBM_PLL_VCO_MAX_MHZ    1620U
++#define CMP_HBM_IDLE_MIN_MHZ       540U
 +#define CMP_HBM_IDLE_NDIV          20U
 +#define CMP_HBM_IDLE_PLDIV         1U
 +#define CMP_HBM_IDLE_REFRESH       48U
++#define CMP_HBM_IDLE_REFRESH_MAX   512U
++#define CMP_HBM_NDIV_MIN           20U
++#define CMP_HBM_NDIV_MAX           255U
++#define CMP_HBM_PLDIV_MAX          8U
++#define CMP_HBM_FB_CLEAR_POLLS     200U
++#define CMP_HBM_HARD_FAIL_LIMIT    5U
++#define CMP_HBM_LOADED_FULL        0U /* Allow full PLL + refresh idle when VRAM loaded */
++#define CMP_HBM_LOADED_REFRESH     1U /* Keep busy clock, allow refresh-only when VRAM loaded */
++#define CMP_HBM_LOADED_BUSY        2U /* Default: stay fully busy (no FB_STOP/PLL/refresh) when VRAM loaded */
++#define CMP_HBM_DEFAULT_VRAM_MIB   16U
++#define CMP_HBM_VRAM_POLL_NS       500000000ULL /* 500 ms host-side PMA check */
 +#define CMP_HBM_FB_MASK0           0x00000080U
 +
 +#define CMP_HBM_FBPA_BASE        0x00900000U
@@ -56,6 +84,7 @@ index 0000000..f307c44
 +#define CMP_HBM_PLL_COEFF        0x3c98U
 +#define CMP_HBM_PLL_LOCK         0x20U
 +#define CMP_HBM_PLL_BYPASS       0x400U
++#define CMP_HBM_MDIV_MASK        0xffU
 +#define CMP_HBM_NDIV_MASK        0xff00U
 +#define CMP_HBM_PLDIV_MASK       0x3f0000U
 +#define CMP_HBM_CLOCK_MASK       (CMP_HBM_NDIV_MASK | CMP_HBM_PLDIV_MASK)
@@ -85,6 +114,9 @@ index 0000000..f307c44
 +
 +struct cmp_hbm_policy {
 +    u32 ndiv, pldiv, refresh, idle_ms, min_cycles;
++    bool keep_clock;    /* ndiv == -1: keep busy clock (refresh-only idle) */
++    bool idle_disabled; /* ndiv == 0: runtime-disabled, stay at busy profile */
++    bool stop_fb;       /* true: FB_STOP around transition; false: PLL/refresh only */
 +    enum cmp_hbm_mode mode;
 +};
 +
@@ -140,12 +172,15 @@ index 0000000..f307c44
 +static void cmp_hbm_init(struct cmp_hbm *hbm, u32 idle_ms)
 +{
 +    memset(hbm, 0, sizeof(*hbm));
-+    hbm->policy.ndiv       = CMP_HBM_IDLE_NDIV;
-+    hbm->policy.pldiv      = CMP_HBM_IDLE_PLDIV;
-+    hbm->policy.refresh    = CMP_HBM_IDLE_REFRESH;
-+    hbm->policy.idle_ms    = (idle_ms >= 100U) ? idle_ms : CMP_HBM_DEFAULT_IDLE_MS;
-+    hbm->policy.min_cycles = CMP_HBM_DEFAULT_MIN_CYCLES;
-+    hbm->policy.mode       = CMP_HBM_AUTO;
++    hbm->policy.ndiv          = CMP_HBM_IDLE_NDIV;
++    hbm->policy.pldiv         = CMP_HBM_IDLE_PLDIV;
++    hbm->policy.refresh       = CMP_HBM_IDLE_REFRESH;
++    hbm->policy.idle_ms       = (idle_ms >= 100U) ? idle_ms : CMP_HBM_DEFAULT_IDLE_MS;
++    hbm->policy.min_cycles    = CMP_HBM_DEFAULT_MIN_CYCLES;
++    hbm->policy.keep_clock    = false;
++    hbm->policy.idle_disabled = false;
++    hbm->policy.stop_fb       = true;
++    hbm->policy.mode          = CMP_HBM_AUTO;
 +}
 +
 +static void cmp_hbm_reset(struct cmp_hbm *hbm)
@@ -163,8 +198,38 @@ index 0000000..f307c44
 +
 +static u32 cmp_hbm_idle_coeff(const struct cmp_hbm *hbm)
 +{
++    if (hbm->policy.keep_clock)
++        return hbm->busy_coeff;
 +    return (hbm->busy_coeff & ~CMP_HBM_CLOCK_MASK) |
 +           (hbm->policy.ndiv << 8) | (hbm->policy.pldiv << 16);
++}
++
++static bool cmp_hbm_clock_supported(const struct cmp_hbm *hbm)
++{
++    u32 mdiv, busy_ndiv, busy_pldiv, num, div;
++
++    if (hbm->policy.keep_clock)
++        return true;
++
++    mdiv       = hbm->busy_coeff & CMP_HBM_MDIV_MASK;
++    busy_ndiv  = (hbm->busy_coeff & CMP_HBM_NDIV_MASK) >> 8;
++    busy_pldiv = (hbm->busy_coeff & CMP_HBM_PLDIV_MASK) >> 16;
++
++    if (mdiv < 1U || mdiv > 2U || busy_pldiv == 0U)
++        return false;
++    if (hbm->policy.ndiv < CMP_HBM_NDIV_MIN || hbm->policy.ndiv > CMP_HBM_NDIV_MAX ||
++        hbm->policy.pldiv < 1U || hbm->policy.pldiv > CMP_HBM_PLDIV_MAX)
++        return false;
++    if (busy_ndiv * hbm->policy.pldiv < hbm->policy.ndiv * busy_pldiv)
++        return false;
++
++    num = CMP_HBM_PLL_REF_MHZ * hbm->policy.ndiv;
++    div = mdiv * hbm->policy.pldiv;
++    if (num < CMP_HBM_IDLE_MIN_MHZ * div)
++        return false;
++    if (num > CMP_HBM_PLL_VCO_MAX_MHZ * mdiv)
++        return false;
++    return true;
 +}
 +
 +static int cmp_hbm_capture_profile(struct cmp_hbm *hbm, void __iomem *bar)
@@ -237,7 +302,9 @@ index 0000000..f307c44
 +        if (!cmp_hbm_readable(value))
 +            return cmp_hbm_problem(hbm, -EIO, "refresh read failed", addr, value);
 +        old = value & CMP_HBM_REFRESH_MASK;
-+        target = idle ? (hbm->policy.refresh << 3) : (hbm->busy_refresh[i] & CMP_HBM_REFRESH_MASK);
++        target = (idle && hbm->policy.refresh > 0U)
++                     ? ((hbm->policy.refresh << 3) & CMP_HBM_REFRESH_MASK)
++                     : (hbm->busy_refresh[i] & CMP_HBM_REFRESH_MASK);
 +        if (target == old || (target < old) != before)
 +            continue;
 +        writel((value & ~CMP_HBM_REFRESH_MASK) | target, bar + addr);
@@ -398,7 +465,7 @@ index 0000000..f307c44
 +
 +static int cmp_hbm_fb_start(struct cmp_hbm *hbm, void __iomem *bar)
 +{
-+    u32 request;
++    u32 request = 0U;
 +    unsigned int i;
 +    int ret;
 +
@@ -410,8 +477,18 @@ index 0000000..f307c44
 +    writel(0U, bar + CMP_HBM_PRI_FENCE);
 +    ndelay(20);
 +    writel(CMP_HBM_FB_STOP, bar + CMP_HBM_FB_STOP_CLEAR);
-+    request = readl(bar + CMP_HBM_FB_STOP_OUTPUT);
-+    if (!cmp_hbm_readable(request) || (request & CMP_HBM_FB_STOP))
++    /* Poll for FB_STOP_OUTPUT clear instead of failing on the first read (Zagitta PR #375). */
++    for (i = 0; i < CMP_HBM_FB_CLEAR_POLLS; i++)
++    {
++        request = readl(bar + CMP_HBM_FB_STOP_OUTPUT);
++        if (!cmp_hbm_readable(request))
++            return cmp_hbm_problem(hbm, -EIO, "HBM FB resume request unreadable",
++                                   CMP_HBM_FB_STOP_OUTPUT, request);
++        if (!(request & CMP_HBM_FB_STOP))
++            break;
++        udelay(10);
++    }
++    if (request & CMP_HBM_FB_STOP)
 +        return cmp_hbm_problem(hbm, -EIO, "HBM FB resume request did not clear",
 +                               CMP_HBM_FB_STOP_OUTPUT, request);
 +    ret = cmp_hbm_fb_wait(hbm, bar, false);
@@ -432,7 +509,8 @@ index 0000000..f307c44
 +    struct cmp_hbm *hbm = work->hbm;
 +    void __iomem *bar = work->bar;
 +    bool idle = work->idle;
-+    int ret = cmp_hbm_fb_stop(hbm, bar);
++    bool stop = hbm->policy.stop_fb;
++    int ret = stop ? cmp_hbm_fb_stop(hbm, bar) : 0;
 +    int resumed;
 +
 +    if (!ret)
@@ -489,9 +567,13 @@ index 0000000..f307c44
 +{
 +    int ret;
 +
-+    if (((hbm->busy_coeff & CMP_HBM_NDIV_MASK) >> 8) * hbm->policy.pldiv <
-+        hbm->policy.ndiv * ((hbm->busy_coeff & CMP_HBM_PLDIV_MASK) >> 16))
-+        return cmp_hbm_problem(hbm, -EINVAL, "HBM idle target exceeds busy clock", 0U, 0U);
++    if (hbm->policy.idle_disabled)
++        return 0;
++    if (hbm->policy.keep_clock && hbm->policy.refresh == 0U)
++        return 0;
++    if (!cmp_hbm_clock_supported(hbm))
++        return cmp_hbm_problem(hbm, -EINVAL, "HBM idle clock outside supported limits",
++                               0U, cmp_hbm_idle_coeff(hbm));
 +
 +    hbm->idle_coeff = cmp_hbm_idle_coeff(hbm);
 +    hbm->idle = true;
@@ -671,7 +753,7 @@ index 0000000..f307c44
 +        *previous = c;
 +    }
 +    hbm->sampled = now;
-+    if (busy)
++    if (busy || hbm->policy.idle_disabled)
 +    {
 +        hbm->quiet_since = now;
 +        return cmp_hbm_restore(hbm, bar);
@@ -686,12 +768,187 @@ index 0000000..f307c44
 +    return ret ? ret : -EAGAIN;
 +}
 +
++/*
++ * Apply updated runtime tuning parameters safely: if any clock/refresh/stop_fb
++ * setting changes while currently idle, restore the busy profile first using
++ * the previous idle_coeff before switching to the new policy and resetting
++ * the quiet timer so multi-parameter sysfs updates coalesce cleanly.
++ */
++static int cmp_hbm_apply_policy(struct cmp_hbm *hbm, void __iomem *bar, u64 now,
++                                bool idle_disabled, bool keep_clock,
++                                u32 ndiv, u32 pldiv, u32 refresh,
++                                u32 min_cycles, bool stop_fb,
++                                bool *changed_out)
++{
++    bool changed;
++
++    hbm->policy.min_cycles = (min_cycles >= 1U) ? min_cycles : 1U;
++    changed = (idle_disabled != hbm->policy.idle_disabled) ||
++              (keep_clock    != hbm->policy.keep_clock) ||
++              (ndiv          != hbm->policy.ndiv) ||
++              (pldiv         != hbm->policy.pldiv) ||
++              (refresh       != hbm->policy.refresh) ||
++              (stop_fb       != hbm->policy.stop_fb);
++    if (!changed)
++    {
++        if (changed_out != NULL)
++            *changed_out = false;
++        return 0;
++    }
++
++    if (hbm->idle || hbm->fb_stopped)
++    {
++        int ret = cmp_hbm_restore(hbm, bar);
++        if (ret)
++        {
++            if (changed_out != NULL)
++                *changed_out = false;
++            return ret;
++        }
++    }
++
++    hbm->policy.idle_disabled = idle_disabled;
++    hbm->policy.keep_clock    = keep_clock;
++    hbm->policy.ndiv          = ndiv;
++    hbm->policy.pldiv         = pldiv;
++    hbm->policy.refresh       = (refresh <= CMP_HBM_IDLE_REFRESH_MAX)
++                                    ? refresh : CMP_HBM_IDLE_REFRESH_MAX;
++    hbm->policy.stop_fb       = stop_fb;
++    if (hbm->profile)
++        hbm->idle_coeff = cmp_hbm_idle_coeff(hbm);
++    hbm->quiet_since = now;
++    if (changed_out != NULL)
++        *changed_out = true;
++    return 0;
++}
++
++static char cmp_hbm_ascii_lower(char c)
++{
++    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
++}
++
++static bool cmp_hbm_ieq_n(const char *a, const char *b, size_t len)
++{
++    size_t i;
++
++    for (i = 0; i < len; i++)
++    {
++        if (cmp_hbm_ascii_lower(a[i]) != cmp_hbm_ascii_lower(b[i]))
++            return false;
++    }
++    return true;
++}
++
++static bool cmp_hbm_bdf_list_contains(const char *list,
++                                      unsigned int domain, unsigned int bus,
++                                      unsigned int dev, unsigned int fn)
++{
++    char full_bdf[20];
++    char short_bdf[12];
++    const char *p, *comma;
++    size_t len, full_len, short_len;
++
++    if (list == NULL || list[0] == '\0')
++        return false;
++
++    snprintf(full_bdf, sizeof(full_bdf), "%04x:%02x:%02x.%x",
++             domain & 0xffffU, bus & 0xffU, dev & 0x1fU, fn & 0x7U);
++    snprintf(short_bdf, sizeof(short_bdf), "%02x:%02x.%x",
++             bus & 0xffU, dev & 0x1fU, fn & 0x7U);
++    full_len = strlen(full_bdf);
++    short_len = strlen(short_bdf);
++
++    p = list;
++    while (*p != '\0')
++    {
++        while (*p == ' ' || *p == '\t' || *p == ',')
++            p++;
++        if (*p == '\0')
++            break;
++        comma = strchr(p, ',');
++        len = (comma != NULL) ? (size_t)(comma - p) : strlen(p);
++        while (len > 0U && (p[len - 1U] == ' ' || p[len - 1U] == '\t'))
++            len--;
++        if ((len == full_len && cmp_hbm_ieq_n(p, full_bdf, len)) ||
++            (len == short_len && cmp_hbm_ieq_n(p, short_bdf, len)))
++            return true;
++        if (comma == NULL)
++            break;
++        p = comma + 1;
++    }
++    return false;
++}
++
++/*
++ * Gate HBM idle transitions when user VRAM is loaded (e.g. an LLM or CUDA test
++ * holding P0). Full 540 MHz clock scaling runs whenever VRAM is empty (P8);
++ * while VRAM is loaded, loaded_mode selects:
++ *   0 (full)         : allow full PLL + refresh scaling even while loaded
++ *   1 (refresh-only) : keep trained HBM PLL clock, relax FBPA_REFRESH only
++ *   2 (busy/default) : stay at full busy clock & refresh (no FB_STOP/PLL/refresh)
++ */
++static void cmp_hbm_resolve_loaded_policy(u32 loaded_mode, bool vram_loaded,
++                                          bool *idle_disabled, bool *keep_clock)
++{
++    if (!vram_loaded)
++        return;
++
++    if (loaded_mode == CMP_HBM_LOADED_BUSY)
++    {
++        *idle_disabled = true;
++    }
++    else if (loaded_mode == CMP_HBM_LOADED_REFRESH && !(*idle_disabled))
++    {
++        *keep_clock = true;
++    }
++}
++
 +#ifdef __KERNEL__
 +
 +static int cmp_hbm_min_cycles = (int)CMP_HBM_DEFAULT_MIN_CYCLES;
 +module_param(cmp_hbm_min_cycles, int, 0644);
 +MODULE_PARM_DESC(cmp_hbm_min_cycles,
 +    "CMP 170HX: minimum non-FB-only PMU counter delta cycles per 20ms poll to wake HBM (default: 8192; 1=strict any non-zero)");
++
++static int cmp_hbm_idle_ndiv = (int)CMP_HBM_IDLE_NDIV;
++module_param(cmp_hbm_idle_ndiv, int, 0644);
++MODULE_PARM_DESC(cmp_hbm_idle_ndiv,
++    "CMP 170HX: idle HBM PLL NDIV (default: 20=540MHz; 40 w/ pldiv=2 for 1080MHz in-spec VCO->540MHz; 28=756MHz; 30=810MHz; -1=keep busy clock/refresh-only; 0=pause idle)");
++
++static int cmp_hbm_idle_pldiv = (int)CMP_HBM_IDLE_PLDIV;
++module_param(cmp_hbm_idle_pldiv, int, 0644);
++MODULE_PARM_DESC(cmp_hbm_idle_pldiv,
++    "CMP 170HX: idle HBM PLL PLDIV post-divider (default: 1; range 1..8, e.g. 2 with idle_ndiv=40 for 540MHz from 1080MHz VCO)");
++
++static int cmp_hbm_idle_refresh = (int)CMP_HBM_IDLE_REFRESH;
++module_param(cmp_hbm_idle_refresh, int, 0644);
++MODULE_PARM_DESC(cmp_hbm_idle_refresh,
++    "CMP 170HX: idle FBPA_REFRESH interval (default: 48; 0=keep factory busy_refresh untouched; 1..512, smaller=more frequent refresh)");
++
++static int cmp_hbm_stop_fb = 1;
++module_param(cmp_hbm_stop_fb, int, 0644);
++MODULE_PARM_DESC(cmp_hbm_stop_fb,
++    "CMP 170HX: assert FB_STOP around HBM idle transitions (1=enabled default, 0=PLL/refresh writes only)");
++
++static int cmp_hbm_loaded_mode = (int)CMP_HBM_LOADED_BUSY;
++module_param(cmp_hbm_loaded_mode, int, 0644);
++MODULE_PARM_DESC(cmp_hbm_loaded_mode,
++    "CMP 170HX: HBM idle policy while user VRAM is loaded (2=busy/hands-off default, 1=refresh-only/no PLL change, 0=full clock scaling); empty VRAM (P8) always allows full idle");
++
++static int cmp_hbm_vram_threshold_mib = (int)CMP_HBM_DEFAULT_VRAM_MIB;
++module_param(cmp_hbm_vram_threshold_mib, int, 0644);
++MODULE_PARM_DESC(cmp_hbm_vram_threshold_mib,
++    "CMP 170HX: host PMA VRAM usage threshold in MiB above which cmp_hbm_loaded_mode applies (default: 16)");
++
++static char *cmp_hbm_bdf = "";
++module_param(cmp_hbm_bdf, charp, 0444);
++MODULE_PARM_DESC(cmp_hbm_bdf,
++    "CMP 170HX: comma-separated PCI BDF allowlist for HBM governor only (empty=all GPUs allowed by cmp_bdf)");
++
++static char *cmp_hbm_exclude_bdf = "";
++module_param(cmp_hbm_exclude_bdf, charp, 0444);
++MODULE_PARM_DESC(cmp_hbm_exclude_bdf,
++    "CMP 170HX: comma-separated PCI BDF blocklist to disable HBM governor on specific GPUs (e.g. 0000:03:00.0)");
 +
 +static u32 cmp170hx_get_hbm_min_cycles(void)
 +{
@@ -700,15 +957,87 @@ index 0000000..f307c44
 +    return (val <= 1) ? 1U : (u32)val;
 +}
 +
++static u32 cmp170hx_get_hbm_loaded_mode(void)
++{
++    int val = READ_ONCE(cmp_hbm_loaded_mode);
++
++    if (val <= 0)
++        return CMP_HBM_LOADED_FULL;
++    if (val == 1)
++        return CMP_HBM_LOADED_REFRESH;
++    return CMP_HBM_LOADED_BUSY;
++}
++
++static u32 cmp170hx_get_hbm_vram_threshold_mib(void)
++{
++    int val = READ_ONCE(cmp_hbm_vram_threshold_mib);
++
++    return (val < 0) ? 0U : (u32)val;
++}
++
++static void cmp170hx_read_hbm_tuning(bool *idle_disabled, bool *keep_clock,
++                                     u32 *ndiv, u32 *pldiv, u32 *refresh,
++                                     bool *stop_fb)
++{
++    int raw_ndiv  = READ_ONCE(cmp_hbm_idle_ndiv);
++    int raw_pldiv = READ_ONCE(cmp_hbm_idle_pldiv);
++    int raw_ref   = READ_ONCE(cmp_hbm_idle_refresh);
++    int raw_stop  = READ_ONCE(cmp_hbm_stop_fb);
++
++    if (raw_ndiv == 0)
++    {
++        *idle_disabled = true;
++        *keep_clock    = false;
++        *ndiv          = CMP_HBM_IDLE_NDIV;
++    }
++    else if (raw_ndiv < 0)
++    {
++        *idle_disabled = false;
++        *keep_clock    = true;
++        *ndiv          = CMP_HBM_IDLE_NDIV;
++    }
++    else
++    {
++        *idle_disabled = false;
++        *keep_clock    = false;
++        *ndiv          = (raw_ndiv > (int)CMP_HBM_NDIV_MAX)
++                             ? CMP_HBM_NDIV_MAX : (u32)raw_ndiv;
++    }
++
++    if (raw_pldiv < 1)
++        *pldiv = 1U;
++    else if (raw_pldiv > (int)CMP_HBM_PLDIV_MAX)
++        *pldiv = CMP_HBM_PLDIV_MAX;
++    else
++        *pldiv = (u32)raw_pldiv;
++
++    if (raw_ref <= 0)
++        *refresh = 0U;
++    else if (raw_ref > (int)CMP_HBM_IDLE_REFRESH_MAX)
++        *refresh = CMP_HBM_IDLE_REFRESH_MAX;
++    else
++        *refresh = (u32)raw_ref;
++
++    *stop_fb = (raw_stop != 0);
++}
++
 +struct cmp_hbm_worker {
 +    struct list_head node;
 +    struct pci_dev *pdev;
++    nv_linux_state_t *nvl;
 +    void __iomem *bar;
 +    struct mutex lock;
 +    struct cmp_hbm hbm;
 +    struct delayed_work work;
 +    struct notifier_block pm_nb;
-+    bool paused, stopping, pm_registered;
++    bool paused, disabled, stopping, pm_registered;
++    bool raw_idle_disabled, raw_keep_clock, raw_stop_fb;
++    u32 raw_ndiv, raw_pldiv, raw_refresh;
++    u32 last_loaded_mode;
++    bool last_vram_loaded, vram_valid;
++    u32 vram_used_mib;
++    u64 vram_sampled_ns;
++    unsigned int hard_fails;
 +    const char *last_reason;
 +    int last_error;
 +    u64 last_report;
@@ -728,7 +1057,8 @@ index 0000000..f307c44
 +
 +static void cmp_hbm_queue(struct cmp_hbm_worker *worker, unsigned long delay)
 +{
-+    if (!READ_ONCE(worker->paused) && !READ_ONCE(worker->stopping))
++    if (!READ_ONCE(worker->paused) && !READ_ONCE(worker->disabled) &&
++        !READ_ONCE(worker->stopping))
 +        mod_delayed_work(system_freezable_wq, &worker->work, delay);
 +}
 +
@@ -766,27 +1096,137 @@ index 0000000..f307c44
 +        pm_runtime_put(&worker->pdev->dev);
 +}
 +
++static bool cmp_hbm_check_vram_loaded(struct cmp_hbm_worker *worker, u64 now,
++                                      u32 loaded_mode)
++{
++    u32 threshold_mib = cmp170hx_get_hbm_vram_threshold_mib();
++
++    if (loaded_mode == CMP_HBM_LOADED_FULL)
++        return false;
++
++    if (worker->vram_sampled_ns == 0ULL || now < worker->vram_sampled_ns ||
++        (now - worker->vram_sampled_ns) >= CMP_HBM_VRAM_POLL_NS)
++    {
++        nv_state_t *nv = (worker->nvl != NULL) ? NV_STATE_PTR(worker->nvl) : NULL;
++        NvU32 used_mib = 0U;
++        NvBool ok = NV_FALSE;
++
++        if (nv != NULL && !nv->removed &&
++            (READ_ONCE(nv->flags) & NV_FLAG_INITIALIZED) != 0U)
++        {
++            nvidia_stack_t *sp = NULL;
++
++            if (nv_kmem_cache_alloc_stack(&sp) == 0)
++            {
++                ok = rm_get_gpu_vram_used_mib(sp, nv, &used_mib);
++                nv_kmem_cache_free_stack(sp);
++            }
++        }
++        worker->vram_valid      = (ok != NV_FALSE);
++        worker->vram_used_mib   = ok ? (u32)used_mib : 0U;
++        worker->vram_sampled_ns = now;
++    }
++
++    /* Fail-safe: if RM/PMA state is unavailable, assume VRAM may be loaded. */
++    if (!worker->vram_valid)
++        return true;
++
++    return worker->vram_used_mib > threshold_mib;
++}
++
 +static void cmp_hbm_sample(struct cmp_hbm_worker *worker)
 +{
 +    struct cmp_hbm *hbm = &worker->hbm;
 +    bool was_profile = hbm->profile;
 +    bool was_idle = hbm->idle;
++    bool raw_disabled, raw_keep_clock, stop_fb;
++    bool eff_disabled, eff_keep_clock;
++    bool vram_loaded, user_changed, policy_changed = false;
++    u32 ndiv, pldiv, refresh, loaded_mode;
 +    u64 start = ktime_get_ns();
 +    int ret;
 +
-+    hbm->policy.min_cycles = cmp170hx_get_hbm_min_cycles();
-+    ret = cmp_hbm_poll(hbm, worker->bar, start);
++    cmp170hx_read_hbm_tuning(&raw_disabled, &raw_keep_clock,
++                             &ndiv, &pldiv, &refresh, &stop_fb);
++    loaded_mode = cmp170hx_get_hbm_loaded_mode();
++    vram_loaded = cmp_hbm_check_vram_loaded(worker, start, loaded_mode);
++
++    user_changed = (raw_disabled   != worker->raw_idle_disabled) ||
++                   (raw_keep_clock != worker->raw_keep_clock) ||
++                   (ndiv           != worker->raw_ndiv) ||
++                   (pldiv          != worker->raw_pldiv) ||
++                   (refresh        != worker->raw_refresh) ||
++                   (stop_fb        != worker->raw_stop_fb) ||
++                   (loaded_mode    != worker->last_loaded_mode);
++
++    eff_disabled   = raw_disabled;
++    eff_keep_clock = raw_keep_clock;
++    cmp_hbm_resolve_loaded_policy(loaded_mode, vram_loaded,
++                                  &eff_disabled, &eff_keep_clock);
++
++    ret = cmp_hbm_apply_policy(hbm, worker->bar, start,
++                               eff_disabled, eff_keep_clock,
++                               ndiv, pldiv, refresh,
++                               cmp170hx_get_hbm_min_cycles(), stop_fb,
++                               &policy_changed);
++    if (!ret)
++    {
++        if (user_changed)
++        {
++            u32 mdiv = (hbm->profile && (hbm->busy_coeff & CMP_HBM_MDIV_MASK))
++                           ? (hbm->busy_coeff & CMP_HBM_MDIV_MASK) : 1U;
++            u32 eff_ndiv  = eff_keep_clock ? ((hbm->busy_coeff & CMP_HBM_NDIV_MASK) >> 8) : ndiv;
++            u32 eff_pldiv = eff_keep_clock ? ((hbm->busy_coeff & CMP_HBM_PLDIV_MASK) >> 16) : pldiv;
++            u32 vco_mhz   = mdiv ? (CMP_HBM_PLL_REF_MHZ * eff_ndiv / mdiv) : 0U;
++            u32 hbm_mhz   = (mdiv && eff_pldiv) ? (vco_mhz / eff_pldiv) : 0U;
++
++            worker->hard_fails        = 0U;
++            worker->raw_idle_disabled = raw_disabled;
++            worker->raw_keep_clock    = raw_keep_clock;
++            worker->raw_ndiv          = ndiv;
++            worker->raw_pldiv         = pldiv;
++            worker->raw_refresh       = refresh;
++            worker->raw_stop_fb       = stop_fb;
++            worker->last_loaded_mode  = loaded_mode;
++            worker->last_vram_loaded  = vram_loaded;
++            dev_info(&worker->pdev->dev,
++                     "CMP HBM: updated idle policy disabled=%u keep_clock=%u ndiv=%u pldiv=%u refresh=%u stop_fb=%u loaded_mode=%u vram_loaded=%u(%uMiB) (vco=%u MHz, hbm=%u MHz)\n",
++                     eff_disabled ? 1U : 0U, eff_keep_clock ? 1U : 0U,
++                     ndiv, pldiv, refresh, stop_fb ? 1U : 0U,
++                     loaded_mode, vram_loaded ? 1U : 0U, worker->vram_used_mib,
++                     vco_mhz, hbm_mhz);
++        }
++        else if (policy_changed || vram_loaded != worker->last_vram_loaded)
++        {
++            worker->last_vram_loaded = vram_loaded;
++            dev_dbg(&worker->pdev->dev,
++                    "CMP HBM: vram_loaded=%u (%u MiB) loaded_mode=%u -> disabled=%u keep_clock=%u\n",
++                    vram_loaded ? 1U : 0U, worker->vram_used_mib, loaded_mode,
++                    eff_disabled ? 1U : 0U, eff_keep_clock ? 1U : 0U);
++        }
++    }
++
++    if (!ret)
++        ret = cmp_hbm_poll(hbm, worker->bar, start);
++
 +    if (!was_profile && hbm->profile)
 +    {
 +        u32 coeff = hbm->busy_coeff;
-+        u32 mdiv = coeff & 0xffU;
-+        u32 ndiv = (coeff >> 8) & 0xffU;
-+        u32 pldiv = (coeff >> 16) & 0x3fU;
-+        u32 mhz = (mdiv && pldiv) ? (27U * ndiv / mdiv / pldiv) : 0U;
++        u32 mdiv = coeff & CMP_HBM_MDIV_MASK;
++        u32 b_ndiv = (coeff & CMP_HBM_NDIV_MASK) >> 8;
++        u32 b_pldiv = (coeff & CMP_HBM_PLDIV_MASK) >> 16;
++        u32 mhz = (mdiv && b_pldiv) ? (CMP_HBM_PLL_REF_MHZ * b_ndiv / mdiv / b_pldiv) : 0U;
++        u32 first_idx = (hbm->first_fbpa >= CMP_HBM_FBPA_BASE)
++                            ? ((hbm->first_fbpa - CMP_HBM_FBPA_BASE) / CMP_HBM_FBPA_STRIDE)
++                            : 0U;
++        u32 busy_ref_raw = (first_idx < 24U) ? hbm->busy_refresh[first_idx] : 0U;
++        u32 busy_ref = (busy_ref_raw & CMP_HBM_REFRESH_MASK) >> 3;
 +
 +        dev_info(&worker->pdev->dev,
-+                 "CMP HBM: captured busy profile %u MHz coeff=0x%x idle_coeff=0x%x fbpas=0x%x first=0x%x\n",
-+                 mhz, coeff, hbm->idle_coeff, hbm->fbpas, hbm->first_fbpa);
++                 "CMP HBM: captured busy profile %u MHz coeff=0x%x busy_refresh=%u (raw=0x%x) idle_coeff=0x%x fbpas=0x%x first=0x%x vram_used=%uMiB\n",
++                 mhz, coeff, busy_ref, busy_ref_raw,
++                 hbm->idle_coeff, hbm->fbpas, hbm->first_fbpa,
++                 worker->vram_used_mib);
 +    }
 +    if (was_idle != hbm->idle)
 +    {
@@ -800,6 +1240,22 @@ index 0000000..f307c44
 +    }
 +    if (ret)
 +    {
++        if (ret != -EAGAIN && ret != -EINVAL)
++        {
++            if (ret == worker->last_error && hbm->reason == worker->last_reason)
++                worker->hard_fails++;
++            else
++                worker->hard_fails = 1U;
++        }
++        if (worker->hard_fails >= CMP_HBM_HARD_FAIL_LIMIT &&
++            !READ_ONCE(worker->disabled))
++        {
++            WRITE_ONCE(worker->disabled, true);
++            dev_warn(&worker->pdev->dev,
++                     "CMP HBM: governor disabled after %u consecutive %s failures (%d); leaving HBM clocks to the driver\n",
++                     worker->hard_fails,
++                     hbm->reason ? hbm->reason : "hardware unavailable", ret);
++        }
 +        if (ret != worker->last_error || hbm->reason != worker->last_reason ||
 +            (ret != -EAGAIN && (start - worker->last_report) >= 5000000000ULL))
 +        {
@@ -814,9 +1270,11 @@ index 0000000..f307c44
 +            worker->last_report = start;
 +        }
 +    }
-+    else if (worker->last_error || !worker->last_report)
++    else
 +    {
-+        worker->last_report = start;
++        worker->hard_fails = 0U;
++        if (worker->last_error || !worker->last_report)
++            worker->last_report = start;
 +    }
 +    worker->last_error = ret;
 +    worker->last_reason = hbm->reason;
@@ -828,12 +1286,14 @@ index 0000000..f307c44
 +    unsigned int delay = CMP_HBM_POLL_MS;
 +    int pm;
 +
-+    if (READ_ONCE(worker->paused) || READ_ONCE(worker->stopping))
++    if (READ_ONCE(worker->paused) || READ_ONCE(worker->disabled) ||
++        READ_ONCE(worker->stopping))
 +        return;
 +
 +    if (mutex_trylock(&worker->lock))
 +    {
-+        if (!READ_ONCE(worker->paused) && !READ_ONCE(worker->stopping))
++        if (!READ_ONCE(worker->paused) && !READ_ONCE(worker->disabled) &&
++            !READ_ONCE(worker->stopping))
 +        {
 +            pm = cmp_hbm_begin(worker);
 +            if (pm >= 0)
@@ -919,7 +1379,8 @@ index 0000000..f307c44
 +{
 +    struct cmp_hbm_worker *worker;
 +    unsigned int domain, bus, slot, fn;
-+    u32 idle_ms;
++    bool idle_disabled, keep_clock, stop_fb;
++    u32 idle_ms, ndiv, pldiv, refresh;
 +    int ret;
 +
 +    if (pdev == NULL || (pdev->device != 0x20C2 && pdev->device != 0x2082))
@@ -933,6 +1394,20 @@ index 0000000..f307c44
 +    if (!cmp170hx_want_hbm_governor(domain, bus, slot, fn))
 +        return;
 +
++    if (cmp_hbm_bdf != NULL && cmp_hbm_bdf[0] != '\0' &&
++        !cmp_hbm_bdf_list_contains(cmp_hbm_bdf, domain, bus, slot, fn))
++    {
++        dev_info(&pdev->dev, "CMP HBM: governor skipped (not in cmp_hbm_bdf)\n");
++        return;
++    }
++
++    if (cmp_hbm_exclude_bdf != NULL && cmp_hbm_exclude_bdf[0] != '\0' &&
++        cmp_hbm_bdf_list_contains(cmp_hbm_exclude_bdf, domain, bus, slot, fn))
++    {
++        dev_info(&pdev->dev, "CMP HBM: governor disabled for this GPU (cmp_hbm_exclude_bdf)\n");
++        return;
++    }
++
 +    if (pci_resource_len(pdev, 0) < 0x00a00000ULL)
 +    {
 +        dev_warn(&pdev->dev, "CMP HBM: BAR0 too small for HBM governor\n");
@@ -945,8 +1420,25 @@ index 0000000..f307c44
 +
 +    idle_ms = cmp170hx_get_hbm_idle_ms();
 +    cmp_hbm_init(&worker->hbm, idle_ms);
-+    worker->hbm.policy.min_cycles = cmp170hx_get_hbm_min_cycles();
++    cmp170hx_read_hbm_tuning(&idle_disabled, &keep_clock,
++                             &ndiv, &pldiv, &refresh, &stop_fb);
++    worker->raw_idle_disabled = idle_disabled;
++    worker->raw_keep_clock    = keep_clock;
++    worker->raw_ndiv          = ndiv;
++    worker->raw_pldiv         = pldiv;
++    worker->raw_refresh       = refresh;
++    worker->raw_stop_fb       = stop_fb;
++    worker->last_loaded_mode  = cmp170hx_get_hbm_loaded_mode();
++    worker->last_vram_loaded  = false;
++    worker->hbm.policy.idle_disabled = idle_disabled;
++    worker->hbm.policy.keep_clock    = keep_clock;
++    worker->hbm.policy.ndiv          = ndiv;
++    worker->hbm.policy.pldiv         = pldiv;
++    worker->hbm.policy.refresh       = refresh;
++    worker->hbm.policy.stop_fb       = stop_fb;
++    worker->hbm.policy.min_cycles    = cmp170hx_get_hbm_min_cycles();
 +    worker->pdev = pdev;
++    worker->nvl  = pci_get_drvdata(pdev);
 +    mutex_init(&worker->lock);
 +    INIT_DELAYED_WORK(&worker->work, cmp_hbm_poll_work);
 +    worker->pm_nb.notifier_call = cmp_hbm_pm_notify;
@@ -976,10 +1468,14 @@ index 0000000..f307c44
 +    mutex_unlock(&cmp_hbm_list_lock);
 +
 +    dev_info(&pdev->dev,
-+             "CMP HBM: governor registered idle_ms=%u min_cycles=%u poll_ms=%u idle_ndiv=%u idle_pldiv=%u idle_refresh=%u transition=stop_machine/fb-stop/bypass\n",
++             "CMP HBM: governor registered idle_ms=%u min_cycles=%u poll_ms=%u idle_ndiv=%d idle_pldiv=%u idle_refresh=%u stop_fb=%u loaded_mode=%u vram_thresh=%uMiB transition=stop_machine/%s/bypass\n",
 +             worker->hbm.policy.idle_ms, worker->hbm.policy.min_cycles,
-+             CMP_HBM_POLL_MS, CMP_HBM_IDLE_NDIV, CMP_HBM_IDLE_PLDIV,
-+             CMP_HBM_IDLE_REFRESH);
++             CMP_HBM_POLL_MS,
++             idle_disabled ? 0 : (keep_clock ? -1 : (int)worker->hbm.policy.ndiv),
++             worker->hbm.policy.pldiv, worker->hbm.policy.refresh,
++             stop_fb ? 1U : 0U, worker->last_loaded_mode,
++             cmp170hx_get_hbm_vram_threshold_mib(),
++             stop_fb ? "fb-stop" : "no-fb-stop");
 +    cmp_hbm_queue(worker, 0);
 +}
 +
@@ -1020,7 +1516,7 @@ index 0000000..f307c44
 +
 +#endif /* NV_CMP_HBM_H */
 diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
-index 9bb5958..26c3b25 100644
+index c01b2d8..9074b3e 100644
 --- a/kernel-open/nvidia/nv-pci.c
 +++ b/kernel-open/nvidia/nv-pci.c
 @@ -65,11 +65,16 @@ int cmp_max_pcie_gen = -1;
@@ -1126,7 +1622,7 @@ index 9bb5958..26c3b25 100644
  #define CMP_FUSE_MAP_SIZE              0x00830000U
  #define CMP_PMC_BOOT_0                 0x00000000U
  #define CMP_FUSE_FUSECTRL              0x00820000U
-@@ -3447,6 +3516,8 @@ nv_pci_probe_body
+@@ -3466,6 +3535,8 @@ nv_pci_probe_body
  
      nvidia_modeset_probe(nvl);
  
@@ -1135,7 +1631,7 @@ index 9bb5958..26c3b25 100644
      /*
       * Dynamic power management should be enabled as the last step.
       * Kernel runtime power management framework can put the device
-@@ -3603,6 +3674,8 @@ static void nv_pci_remove_helper(struct pci_dev *pci_dev, bool block_if_gpu_in_u
+@@ -3622,6 +3693,8 @@ static void nv_pci_remove_helper(struct pci_dev *pci_dev, bool block_if_gpu_in_u
          return;
      }
  
@@ -1156,8 +1652,119 @@ index bfef671..4669655 100644
  
  ifeq ($(NV_BUILD_TYPE),release)
   NVIDIA_CFLAGS += -UDEBUG -U_DEBUG -DNDEBUG
+diff --git a/src/nvidia/arch/nvalloc/unix/include/nv.h b/src/nvidia/arch/nvalloc/unix/include/nv.h
+index ba72129..0d1a6fa 100644
+--- a/src/nvidia/arch/nvalloc/unix/include/nv.h
++++ b/src/nvidia/arch/nvalloc/unix/include/nv.h
+@@ -1297,6 +1297,7 @@ NV_STATUS  NV_API_CALL rm_ref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_d
+ void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_dynamic_power_mode_t);
+ NV_STATUS  NV_API_CALL rm_transition_dynamic_power(nvidia_stack_t *, nv_state_t *, NvBool, NvBool *);
+ void       NV_API_CALL rm_get_power_info(nvidia_stack_t *, nv_state_t *, nv_power_info_t *);
++NvBool     NV_API_CALL rm_get_gpu_vram_used_mib(nvidia_stack_t *, nv_state_t *, NvU32 *);
+ 
+ void       NV_API_CALL rm_acpi_notify(nvidia_stack_t *, nv_state_t *, NvU32);
+ void       NV_API_CALL rm_acpi_nvpcf_notify(nvidia_stack_t *);
+diff --git a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
+index 8bf8a34..68d9667 100644
+--- a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
++++ b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
+@@ -80,6 +80,8 @@
+ #include <osapi.h>
+ 
+ #include <gpu/mem_mgr/mem_mgr.h>
++#include <gpu/mem_mgr/heap.h>
++#include <gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h>
+ #include <gpu/kern_gpu_power.h>
+ #include <gpu_mgr/gpu_mgr.h>
+ #include <core/locks.h>
+@@ -3270,3 +3272,73 @@ void NV_API_CALL rm_get_power_info(
+     powerInfo->db_support = pDbStatus;
+ }
+ 
++NvBool NV_API_CALL rm_get_gpu_vram_used_mib(
++    nvidia_stack_t *sp,
++    nv_state_t     *pNv,
++    NvU32          *pUsedMib
++)
++{
++    THREAD_STATE_NODE threadState;
++    void             *fp;
++    GPU_MASK          gpuMask;
++    NvBool            ok = NV_FALSE;
++    NvU32             usedMib = 0U;
++
++    if (pNv == NULL || pUsedMib == NULL)
++        return NV_FALSE;
++
++    NV_ENTER_RM_RUNTIME(sp, fp);
++    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
++
++    if (rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DYN_POWER) == NV_OK)
++    {
++        OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(pNv);
++
++        if ((pGpu != NULL) &&
++            (rmGpuGroupLockAcquire(pGpu->gpuInstance, GPU_LOCK_GRP_SUBDEVICE,
++                                   GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DYN_POWER,
++                                   &gpuMask) == NV_OK))
++        {
++            if (FULL_GPU_SANITY_CHECK(pGpu) &&
++                !API_GPU_IN_RESET_SANITY_CHECK(pGpu) &&
++                !pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST) &&
++                pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_CONNECTED) &&
++                !pGpu->getProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERED) &&
++                !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
++            {
++                MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
++                Heap          *pHeap          = GPU_GET_HEAP(pGpu);
++
++                if (pMemoryManager != NULL &&
++                    pHeap != NULL &&
++                    memmgrIsPmaInitialized(pMemoryManager) &&
++                    pHeap->pPmaObject != NULL)
++                {
++                    NvU64 freeMem = 0ULL;
++                    NvU64 totalMem = 0ULL;
++                    NvU64 usedBytes = 0ULL;
++
++                    pmaGetFreeMemory(pHeap->pPmaObject, &freeMem);
++                    pmaGetTotalMemory(pHeap->pPmaObject, &totalMem);
++                    if (totalMem > freeMem)
++                        usedBytes = totalMem - freeMem;
++                    usedMib = (NvU32)((usedBytes + ((1ULL << 20) - 1ULL)) >> 20);
++                    ok = NV_TRUE;
++                }
++            }
++
++            rmGpuGroupLockRelease(gpuMask, GPUS_LOCK_FLAGS_NONE);
++        }
++
++        rmapiLockRelease();
++    }
++
++    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
++    NV_EXIT_RM_RUNTIME(sp, fp);
++
++    if (ok)
++        *pUsedMib = usedMib;
++    return ok;
++}
++
++
+diff --git a/src/nvidia/exports_link_command.txt b/src/nvidia/exports_link_command.txt
+index 1c434b9..1966c6f 100644
+--- a/src/nvidia/exports_link_command.txt
++++ b/src/nvidia/exports_link_command.txt
+@@ -209,6 +209,7 @@
+ --undefined=rm_transition_dynamic_power
+ --undefined=rm_acpi_notify
+ --undefined=rm_get_power_info
++--undefined=rm_get_gpu_vram_used_mib
+ --undefined=rm_disable_iomap_wc
+ --undefined=rm_is_altstack_in_use
+ --undefined=rm_acpi_nvpcf_notify
 diff --git a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
-index 892303a..1012c7c 100644
+index 47134c0..c9c8951 100644
 --- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
 +++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
 @@ -132,6 +132,71 @@ NV_STATUS kgspSec2PostblTimingRebuildStockSignature(OBJGPU *pGpu, KernelGsp *pKe
@@ -1232,7 +1839,7 @@ index 892303a..1012c7c 100644
  
  static NvU32
  _kgspCmp170hxPopcount(NvU32 v)
-@@ -6014,6 +6079,39 @@ _kgspBootGspRm(OBJGPU *pGpu, KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw, GPU_MA
+@@ -6074,6 +6139,39 @@ _kgspBootGspRm(OBJGPU *pGpu, KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw, GPU_MA
              GPU_REG_WR32(pGpu, 0x001fa82cU, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa830U, 0x00000000U);
              GPU_REG_WR32(pGpu, 0x001fa80cU, GPU_REG_RD32(pGpu, 0x001fa80cU) & ~0x10U);
          }
@@ -1272,7 +1879,7 @@ index 892303a..1012c7c 100644
          plmStatus = kgspSec2PostblTimingRebuildStockSignature(pGpu, pKernelGsp);
          if (plmStatus != NV_OK)
          {
-@@ -6143,6 +6241,10 @@ kgspInitRm_IMPL
+@@ -6203,6 +6301,10 @@ kgspInitRm_IMPL
              // Got a VBIOS image, now parse it for FWSEC.
              status = kgspParseFwsecUcodeFromVbiosImg(pGpu, pKernelGsp, pVbiosImg,
                                                       &pKernelGsp->pFwsecUcode, &vbiosVersionCombined);
