@@ -1,5 +1,5 @@
 diff --git a/kernel-open/common/inc/nv.h b/kernel-open/common/inc/nv.h
-index 2731195..6408b9f 100644
+index 74e5ec1..4eb72ff 100644
 --- a/kernel-open/common/inc/nv.h
 +++ b/kernel-open/common/inc/nv.h
 @@ -785,6 +785,14 @@ typedef struct
@@ -17,10 +17,10 @@ index 2731195..6408b9f 100644
  typedef enum
  {
      NV_MEMORY_TYPE_SYSTEM,      /* Memory mapped for ROM, SBIOS and physical RAM. */
-@@ -1299,6 +1307,8 @@ NV_STATUS  NV_API_CALL rm_ref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_d
- void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_dynamic_power_mode_t);
+@@ -1300,6 +1308,8 @@ void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv
  NV_STATUS  NV_API_CALL rm_transition_dynamic_power(nvidia_stack_t *, nv_state_t *, NvBool, NvBool *);
  void       NV_API_CALL rm_get_power_info(nvidia_stack_t *, nv_state_t *, nv_power_info_t *);
+ NvBool     NV_API_CALL rm_get_gpu_vram_used_mib(nvidia_stack_t *, nv_state_t *, NvU32 *);
 +void       NV_API_CALL rm_get_gpu_temp_info(nvidia_stack_t *, nv_state_t *, nv_temp_info_t *);
 +void       NV_API_CALL rm_disable_gpu_hwmon_poll(nvidia_stack_t *, nv_state_t *);
  
@@ -599,7 +599,7 @@ index a1bf7bd..2dfe930 100644
      rc = nv_platform_register_driver();
      if (rc < 0)
 diff --git a/src/nvidia/arch/nvalloc/unix/include/nv.h b/src/nvidia/arch/nvalloc/unix/include/nv.h
-index ba72129..6fd64bd 100644
+index 0d1a6fa..39459b1 100644
 --- a/src/nvidia/arch/nvalloc/unix/include/nv.h
 +++ b/src/nvidia/arch/nvalloc/unix/include/nv.h
 @@ -785,6 +785,14 @@ typedef struct
@@ -617,20 +617,20 @@ index ba72129..6fd64bd 100644
  typedef enum
  {
      NV_MEMORY_TYPE_SYSTEM,      /* Memory mapped for ROM, SBIOS and physical RAM. */
-@@ -1297,6 +1305,8 @@ NV_STATUS  NV_API_CALL rm_ref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_d
- void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv_dynamic_power_mode_t);
+@@ -1298,6 +1306,8 @@ void       NV_API_CALL rm_unref_dynamic_power(nvidia_stack_t *, nv_state_t *, nv
  NV_STATUS  NV_API_CALL rm_transition_dynamic_power(nvidia_stack_t *, nv_state_t *, NvBool, NvBool *);
  void       NV_API_CALL rm_get_power_info(nvidia_stack_t *, nv_state_t *, nv_power_info_t *);
+ NvBool     NV_API_CALL rm_get_gpu_vram_used_mib(nvidia_stack_t *, nv_state_t *, NvU32 *);
 +void       NV_API_CALL rm_get_gpu_temp_info(nvidia_stack_t *, nv_state_t *, nv_temp_info_t *);
 +void       NV_API_CALL rm_disable_gpu_hwmon_poll(nvidia_stack_t *, nv_state_t *);
  
  void       NV_API_CALL rm_acpi_notify(nvidia_stack_t *, nv_state_t *, NvU32);
  void       NV_API_CALL rm_acpi_nvpcf_notify(nvidia_stack_t *);
 diff --git a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
-index 8bf8a34..5cd481e 100644
+index 68d9667..23823b0 100644
 --- a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
 +++ b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
-@@ -92,6 +92,9 @@
+@@ -93,6 +93,9 @@
  #include <ctrl/ctrl0080/ctrl0080gpu.h>
  #include <ctrl/ctrl2080/ctrl2080unix.h>
  #include <gpu/timer/objtmr.h>
@@ -640,14 +640,14 @@ index 8bf8a34..5cd481e 100644
  
  
  // mask holding dynamic power supported GPUs
-@@ -3270,3 +3273,327 @@ void NV_API_CALL rm_get_power_info(
-     powerInfo->db_support = pDbStatus;
+@@ -3337,4 +3340,325 @@ NvBool NV_API_CALL rm_get_gpu_vram_used_mib(
+     return ok;
  }
  
 +extern NV_STATUS gpuRusdEnableHwmonThermalPoll(OBJGPU *pGpu);
 +extern void gpuRusdDisableHwmonThermalPoll(OBJGPU *pGpu);
 +extern void gpuRusdClearHwmonThermalPollMask(OBJGPU *pGpu);
-+
+ 
 +static NvBool
 +_cmpReadRusdTempMc(
 +    NV00DE_SHARED_DATA    *pShared,
@@ -966,16 +966,14 @@ index 8bf8a34..5cd481e 100644
 +    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
 +    NV_EXIT_RM_RUNTIME(sp, fp);
 +}
-+
-+
 diff --git a/src/nvidia/exports_link_command.txt b/src/nvidia/exports_link_command.txt
-index 1c434b9..bf0f986 100644
+index 1966c6f..c1af9cf 100644
 --- a/src/nvidia/exports_link_command.txt
 +++ b/src/nvidia/exports_link_command.txt
-@@ -209,6 +209,8 @@
- --undefined=rm_transition_dynamic_power
+@@ -210,6 +210,8 @@
  --undefined=rm_acpi_notify
  --undefined=rm_get_power_info
+ --undefined=rm_get_gpu_vram_used_mib
 +--undefined=rm_get_gpu_temp_info
 +--undefined=rm_disable_gpu_hwmon_poll
  --undefined=rm_disable_iomap_wc

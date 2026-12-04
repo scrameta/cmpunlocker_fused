@@ -30,6 +30,8 @@ OPT_HBM_IDLE_NDIV=""
 OPT_HBM_IDLE_PLDIV=""
 OPT_HBM_IDLE_REFRESH=""
 OPT_HBM_STOP_FB=-1
+OPT_HBM_LOADED_MODE=""
+OPT_HBM_VRAM_THRESHOLD_MIB=""
 OPT_HBM_BDF=""
 OPT_HBM_EXCLUDE_BDF=""
 for arg in "$@"; do
@@ -91,6 +93,20 @@ for arg in "$@"; do
             fi
             ;;
         --hbm-no-stop-fb) OPT_HBM_STOP_FB=0 ;;
+        --hbm-loaded-mode=*)
+            OPT_HBM_LOADED_MODE="${arg#--hbm-loaded-mode=}"
+            if [[ ! "${OPT_HBM_LOADED_MODE}" =~ ^[0-2]$ ]]; then
+                echo "Invalid --hbm-loaded-mode value: ${OPT_HBM_LOADED_MODE} (expected 0, 1, or 2)" >&2
+                exit 1
+            fi
+            ;;
+        --hbm-vram-threshold-mib=*)
+            OPT_HBM_VRAM_THRESHOLD_MIB="${arg#--hbm-vram-threshold-mib=}"
+            if [[ ! "${OPT_HBM_VRAM_THRESHOLD_MIB}" =~ ^[0-9]+$ ]]; then
+                echo "Invalid --hbm-vram-threshold-mib value: ${OPT_HBM_VRAM_THRESHOLD_MIB} (expected >= 0)" >&2
+                exit 1
+            fi
+            ;;
         --hbm-bdf=*)
             OPT_HBM_BDF="${arg#--hbm-bdf=}"
             if [[ ! "${OPT_HBM_BDF}" =~ ^[0-9a-fA-F:.,]+$ ]]; then
@@ -119,6 +135,7 @@ Usage: sudo ./install.sh [--profile=8gb|10gb] [--auto] [--unlock-vram]
                         [--p8-min-mhz=N] [--hbm-idle-ms=N] [--hbm-min-cycles=N]
                         [--hbm-idle-ndiv=N] [--hbm-idle-pldiv=N]
                         [--hbm-idle-refresh=N] [--hbm-no-stop-fb]
+                        [--hbm-loaded-mode=0|1|2] [--hbm-vram-threshold-mib=N]
                         [--hbm-bdf=LIST] [--hbm-exclude-bdf=LIST]
                         [--swiff-service] [--no-swiff-service] [--no-iommu]
                         [--no-gen2-service] [--no-passthrough]
@@ -164,6 +181,13 @@ Usage: sudo ./install.sh [--profile=8gb|10gb] [--auto] [--unlock-vram]
                   0=keep factory busy_refresh untouched; smaller=more frequent)
   --hbm-no-stop-fb
                   Set cmp_hbm_stop_fb=0 (skip FB_STOP around HBM transitions)
+  --hbm-loaded-mode=N
+                  Set cmp_hbm_loaded_mode=N (idle behavior while user VRAM is
+                  loaded: 2=busy/hands-off default, 1=refresh-only/no PLL write,
+                  0=full clock scaling; empty VRAM/P8 always allows full idle)
+  --hbm-vram-threshold-mib=N
+                  Set cmp_hbm_vram_threshold_mib=N (host PMA VRAM threshold in
+                  MiB above which cmp_hbm_loaded_mode applies; default 16)
   --hbm-bdf=LIST  Set cmp_hbm_bdf=LIST (comma-separated PCI BDF allowlist for
                   HBM governor only)
   --hbm-exclude-bdf=LIST
@@ -410,6 +434,8 @@ CMP_MOD_OPTS=""
 [[ -n "${OPT_HBM_IDLE_PLDIV}" ]] && CMP_MOD_OPTS+=" cmp_hbm_idle_pldiv=${OPT_HBM_IDLE_PLDIV}"
 [[ -n "${OPT_HBM_IDLE_REFRESH}" ]] && CMP_MOD_OPTS+=" cmp_hbm_idle_refresh=${OPT_HBM_IDLE_REFRESH}"
 (( OPT_HBM_STOP_FB == 0 )) && CMP_MOD_OPTS+=" cmp_hbm_stop_fb=0"
+[[ -n "${OPT_HBM_LOADED_MODE}" ]] && CMP_MOD_OPTS+=" cmp_hbm_loaded_mode=${OPT_HBM_LOADED_MODE}"
+[[ -n "${OPT_HBM_VRAM_THRESHOLD_MIB}" ]] && CMP_MOD_OPTS+=" cmp_hbm_vram_threshold_mib=${OPT_HBM_VRAM_THRESHOLD_MIB}"
 [[ -n "${OPT_HBM_BDF}" ]] && CMP_MOD_OPTS+=" cmp_hbm_bdf=\"${OPT_HBM_BDF}\""
 [[ -n "${OPT_HBM_EXCLUDE_BDF}" ]] && CMP_MOD_OPTS+=" cmp_hbm_exclude_bdf=\"${OPT_HBM_EXCLUDE_BDF}\""
 
@@ -438,6 +464,8 @@ cat > /etc/modprobe.d/cmp-pcie-gen2.conf <<EOF
 #   cmp_hbm_idle_pldiv=1     (idle PLL PLDIV 1..8; 2 with idle_ndiv=40 for in-spec 1080 MHz VCO -> 540 MHz)
 #   cmp_hbm_idle_refresh=48  (idle FBPA_REFRESH 0..512; 0=keep factory busy_refresh; smaller=more frequent)
 #   cmp_hbm_stop_fb=1        (1=assert FB_STOP around HBM transitions default; 0=PLL/refresh writes only)
+#   cmp_hbm_loaded_mode=2    (idle policy when VRAM loaded: 2=busy/hands-off default, 1=refresh-only, 0=full)
+#   cmp_hbm_vram_threshold_mib=16 (PMA VRAM usage threshold in MiB for cmp_hbm_loaded_mode)
 #   cmp_hbm_bdf=""           (optional comma-separated BDF allowlist for HBM governor only)
 #   cmp_hbm_exclude_bdf=""   (optional comma-separated BDF blocklist to exclude GPUs from HBM governor)
 #   cmp_bdf=0000:01:00.0     (optional comma-separated BDF filter for advanced options)

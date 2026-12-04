@@ -48,6 +48,10 @@ def test_p8_low_power_conservative_defaults():
     assert "+module_param(cmp_hbm_idle_pldiv, int, 0644);" in text
     assert "+module_param(cmp_hbm_idle_refresh, int, 0644);" in text
     assert "+module_param(cmp_hbm_stop_fb, int, 0644);" in text
+    assert "+module_param(cmp_hbm_loaded_mode, int, 0644);" in text
+    assert "+module_param(cmp_hbm_vram_threshold_mib, int, 0644);" in text
+    assert "+static int cmp_hbm_loaded_mode = (int)CMP_HBM_LOADED_BUSY;" in text
+    assert "rm_get_gpu_vram_used_mib" in text
     assert "+module_param(cmp_hbm_bdf, charp, 0444);" in text
     assert "+module_param(cmp_hbm_exclude_bdf, charp, 0444);" in text
     assert "CMP_HBM_FB_CLEAR_POLLS" in text
@@ -685,6 +689,36 @@ static void test_tuning_and_live_policy(void) {
     assert(cmp_hbm_bdf_list_contains("03:00.0", 0, 3, 0, 0));
     assert(cmp_hbm_bdf_list_contains("0000:01:00.0, 0000:0A:00.0", 0, 0x0a, 0, 0));
     assert(!cmp_hbm_bdf_list_contains("0000:01:00.0", 0, 3, 0, 0));
+
+    /* 7. VRAM-loaded gating policy (P8 empty vs P0 loaded). */
+    {
+        bool dis, kc;
+
+        /* Empty VRAM (P8): full idle allowed regardless of loaded_mode. */
+        dis = false; kc = false;
+        cmp_hbm_resolve_loaded_policy(CMP_HBM_LOADED_BUSY, false, &dis, &kc);
+        assert(!dis && !kc);
+
+        /* Loaded VRAM + mode=2 (busy/default): disables idle completely. */
+        dis = false; kc = false;
+        cmp_hbm_resolve_loaded_policy(CMP_HBM_LOADED_BUSY, true, &dis, &kc);
+        assert(dis && !kc);
+
+        /* Loaded VRAM + mode=1 (refresh-only): forces keep_clock without disabling idle. */
+        dis = false; kc = false;
+        cmp_hbm_resolve_loaded_policy(CMP_HBM_LOADED_REFRESH, true, &dis, &kc);
+        assert(!dis && kc);
+
+        /* Loaded VRAM + mode=1 when user explicitly paused (ndiv=0): stays disabled. */
+        dis = true; kc = false;
+        cmp_hbm_resolve_loaded_policy(CMP_HBM_LOADED_REFRESH, true, &dis, &kc);
+        assert(dis && !kc);
+
+        /* Loaded VRAM + mode=0 (full): leaves full clock scaling enabled. */
+        dis = false; kc = false;
+        cmp_hbm_resolve_loaded_policy(CMP_HBM_LOADED_FULL, true, &dis, &kc);
+        assert(!dis && !kc);
+    }
 }
 
 int main(void) {
@@ -742,7 +776,8 @@ def test_install_sh_p8_cli_flags():
         "--p8-low-power", "--no-p8-low-power", "--p8-vbios",
         "--no-hbm-governor", "--p8-min-mhz=N", "--hbm-idle-ms=N",
         "--hbm-min-cycles=N", "--hbm-idle-ndiv=N", "--hbm-idle-pldiv=N",
-        "--hbm-idle-refresh=N", "--hbm-no-stop-fb", "--hbm-bdf=LIST",
+        "--hbm-idle-refresh=N", "--hbm-no-stop-fb", "--hbm-loaded-mode=N",
+        "--hbm-vram-threshold-mib=N", "--hbm-bdf=LIST",
         "--hbm-exclude-bdf=LIST",
     ):
         assert flag in r.stdout
@@ -756,6 +791,9 @@ def test_install_sh_p8_cli_flags():
         "--hbm-idle-pldiv=0",
         "--hbm-idle-pldiv=9",
         "--hbm-idle-refresh=600",
+        "--hbm-loaded-mode=3",
+        "--hbm-loaded-mode=-1",
+        "--hbm-vram-threshold-mib=-5",
         "--hbm-bdf=bad;bdf",
         "--hbm-exclude-bdf=bad bdf",
     ):
